@@ -19,7 +19,8 @@ from typing import Any, Iterable
 STOPPED = ("terminated", "killed")
 SIGNAL_LOOKBACK = 20.0     # correlation window + the time attribution may take
 RECENT = 24 * 3600.0       # the client is "protected" after a day without incidents
-SAME_ATTACK = 60.0         # an alert this soon after a stop doesn't hide the stop
+SAME_ATTACK = 60.0         # verdicts closer together than this are about one attack
+MAX_ALERTS_SHOWN = 4       # earlier alerts listed in a timeline; more are summed up
 TRUSTED_MESSAGE = "program trusted"
 KINDS = ("velocity", "entropy", "canary")
 
@@ -111,6 +112,53 @@ def current_incident(db: Path, now: float | None = None) -> dict[str, Any] | Non
     return latest
 
 
+def _earlier_alerts(conn: sqlite3.Connection, incident_id: int, detected: float) -> list[dict[str, Any]]:
+    """Alert-only verdicts of the same attack before this one, oldest first.
+
+    Same rule as the files ``service.ClientAgent`` carries over: each detection
+    is within SAME_ATTACK of the next one, and a stop or an agent restart ends
+    the attack. Detections are compared, not verdict rows: those are written
+    only after attribution, seconds later.
+    """
+    alerts: list[dict[str, Any]] = []
+    verdict: dict[str, Any] | None = None   # waiting for the signal that led to it
+    after: list[dict[str, Any]] = []        # its mitigation, met before it when reading backwards
+    following = detected
+
+    def belongs(at: float) -> bool:
+        nonlocal verdict, following
+        assert verdict is not None
+        candidate, verdict = verdict, None  # decided, either way
+        if following - at > SAME_ATTACK:
+            return False
+        alerts.append({**candidate, "detected": at})
+        following = at
+        return True
+
+    # "+category" keeps SQLite reading backwards by id, so this can end early.
+    for r in conn.execute("SELECT * FROM audit_log WHERE id < ? AND +category IN"
+                          " ('signal', 'verdict', 'mitigation', 'system') ORDER BY id DESC", (incident_id,)):
+        if r["category"] == "signal":
+            if verdict is not None:
+                close = verdict["time"] - r["ts"] < SIGNAL_LOOKBACK
+                if not belongs(r["ts"] if close else verdict["time"]):
+                    break
+        elif r["category"] == "mitigation":
+            after = [_row(r)]
+        elif r["category"] == "verdict":
+            if verdict is not None and not belongs(verdict["time"]):
+                break
+            verdict, after = _summary(_row(r), after), []
+            if verdict["state"] == "stopped":
+                verdict = None
+                break
+        elif r["message"] == "agent started":
+            break
+    if verdict is not None:
+        belongs(verdict["time"])
+    return alerts[::-1]
+
+
 def get_incident(db: Path, incident_id: int) -> dict[str, Any] | None:
     if not db.exists():
         return None
@@ -129,13 +177,16 @@ def get_incident(db: Path, incident_id: int) -> dict[str, Any] | None:
         after = [_row(r) for r in conn.execute(
             "SELECT * FROM audit_log WHERE category IN ('mitigation', 'incident') AND id > ? AND id < ? ORDER BY id",
             (incident_id, nxt))]
+        # The signal that completes the quorum is logged right before the agent responds.
+        detected = signals[-1]["ts"] if signals else v["ts"]
+        earlier = _earlier_alerts(conn, incident_id, detected)
+    if earlier:
+        detected = earlier[0]["detected"]
     result = _summary(v, after)
     action = next((r for r in after if r["category"] == "mitigation"), None)
     extra_row = next((r for r in after if r["category"] == "incident"), None)
     extra = extra_row["details"] if extra_row else {}
 
-    # The signal that completes the quorum is logged right before the agent responds.
-    detected = signals[-1]["ts"] if signals else v["ts"]
     peaks = dict(extra.get("peaks") or {})
     for s in signals:
         kind = s["message"].split(" ", 1)[0]
@@ -156,18 +207,26 @@ def get_incident(db: Path, incident_id: int) -> dict[str, Any] | None:
             "signed": extra.get("signed"),
         } if v["pid"] else None,
         "affected_files": extra.get("files"),
-        "timeline": _timeline(v, signals, action, extra_row, result),
+        "timeline": _timeline(v, signals, action, extra_row, result, earlier),
     })
     return result
 
 
 def _timeline(verdict: dict[str, Any], signals: Iterable[dict[str, Any]], action: dict[str, Any] | None,
-              extra: dict[str, Any] | None, incident: dict[str, Any]) -> list[dict[str, Any]]:
+              extra: dict[str, Any] | None, incident: dict[str, Any],
+              earlier: list[dict[str, Any]]) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
 
     def add(ts: float, text: str, highlight: bool = False) -> None:
         items.append({"time": ts, "text": text, "highlight": highlight})
 
+    hidden = len(earlier) - MAX_ALERTS_SHOWN
+    for n, alert in enumerate(earlier):
+        if n == 0 or n > hidden:  # the first one explains the time, the latest ones the outcome
+            reason = alert["no_action_reason"]
+            add(alert["detected"], "Suspicious activity detected, no process stopped" + (f": {reason}" if reason else ""))
+        elif n == 1:
+            add(alert["detected"], f"{hidden} more alert{'' if hidden == 1 else 's'}, no process stopped")
     for s in signals:
         kind, value = s["message"].split(" ", 1)[0], s["details"].get("value") or 0.0
         name = Path((s["path"] or "").replace("\\", "/")).name
