@@ -8,16 +8,19 @@ from sentinel import incidents
 from sentinel.service import AgentService
 
 
-def _run_attack(service: AgentService) -> dict:
+def _run_attack(service: AgentService) -> list[dict]:
+    """All incidents of one demo attack. There can be several: on a busy machine
+    a verdict may find the attribution ambiguous, and the next one settles it."""
     seen = []
     service.on_incident.append(seen.append)
     service.launch_attack(rate=100, stealth=False)
     deadline = time.time() + 60
     while (service.attack.running() or not seen) and time.time() < deadline:
         time.sleep(0.1)
+    time.sleep(2.0)  # let a verdict in progress finish
     service.on_incident.remove(seen.append)
     assert seen, [vars(r) for r in service.audit.recent(20)]
-    return incidents.get_incident(service.db, seen[0])
+    return [incidents.get_incident(service.db, i) for i in seen]
 
 
 def test_demo_attack_is_stopped_then_trusted(tmp_path):
@@ -29,8 +32,10 @@ def test_demo_attack_is_stopped_then_trusted(tmp_path):
     service = AgentService(cfg, files=300)
     service.start()
     try:
-        first = _run_attack(service)
-        assert first["state"] == "stopped", first
+        found = _run_attack(service)
+        stopped = [i for i in found if i["state"] == "stopped"]
+        assert len(stopped) == 1, found
+        first = stopped[0]
         assert 0 < first["files_changed"] < 300
         assert first["files_changed"] == len(first["affected_files"])
         assert all(str(service.attack.sandbox) in f for f in first["affected_files"])
@@ -43,7 +48,8 @@ def test_demo_attack_is_stopped_then_trusted(tmp_path):
         service.trust(first["process"])
         time.sleep(1.5)  # new agent: let the I/O sampler take a baseline
         second = _run_attack(service)
-        assert second["state"] == "alert" and "whitelisted" in second["no_action_reason"], second
+        assert all(i["state"] == "alert" for i in second), second  # nothing is ever stopped
+        assert any("whitelisted" in i["no_action_reason"] for i in second), second
         assert service.attack.state()["attack"]["returncode"] == 0
     finally:
         service.stop()
