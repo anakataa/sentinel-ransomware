@@ -10,6 +10,8 @@ Exit code 0 = the executable detected and stopped the simulator.
 
 does the same with the windowed desktop client and its API: the client must
 start with its window hidden, and report the stopped simulator as an incident.
+An attack can cause several verdicts; an ambiguous one is alert-only and the
+next may stop the simulator, so all of them are considered.
 """
 
 from __future__ import annotations
@@ -64,6 +66,36 @@ def wait_until(what: str, check, timeout: float = 60.0):
     raise SystemExit(f"SMOKE TEST FAILED: {what} did not happen within {timeout:.0f} s")
 
 
+def attack_incidents(timeout: float = 60.0) -> list[dict]:
+    """The incidents of the running attack, once its outcome is certain.
+
+    That is when one is "stopped" and fully recorded, or when the simulator has
+    exited and no verdict is pending. A verdict being worked on is not listed
+    yet, but the agent writes no telemetry meanwhile: fresh telemetry from well
+    after the exit means it has dealt with everything the simulator did.
+    """
+    deadline = time.monotonic() + timeout
+    exited = None
+    found: list[dict] = []
+    while time.monotonic() < deadline:
+        state, status = request("/api/state"), request("/api/status")
+        found = request("/api/incidents")["incidents"]
+        if any(i["state"] == "stopped" and i["files_changed"] is not None for i in found):
+            break
+        if not state["attack"]["running"]:
+            exited = exited or status["server_time"]
+            last = status["last_check"] or 0.0
+            idle = last > exited + 2.0 and status["server_time"] - last < 1.0
+            if idle and not any(i["state"] == "pending" for i in found):
+                break
+        time.sleep(0.5)
+    return found
+
+
+def was_stopped(found: list[dict]) -> bool:
+    return any(i["state"] == "stopped" and (i["files_changed"] or 0) > 0 for i in found)
+
+
 def client(exe: Path) -> int:
     work = Path(tempfile.mkdtemp(prefix="sentinel-client-smoke-"))
     docs = work / "Documents"
@@ -78,13 +110,11 @@ def client(exe: Path) -> int:
         again = subprocess.run([str(exe), "--port", str(PORT)], timeout=60).returncode
         print("second launch hands over, exit code", again)
         print("attack:", request("/api/attack", {"rate": 100}))
-        done = wait_until("incident", lambda: [
-            i for i in request("/api/incidents")["incidents"] if i["state"] != "pending"])
-        time.sleep(1)
-        incident = request(f"/api/incidents/{done[0]['id']}")
-        print(json.dumps({k: incident[k] for k in ("state", "process", "action", "files_changed", "stopped_after",
-                                                   "no_action_reason")}, indent=2))
-        ok = incident["state"] == "stopped" and incident["files_changed"] and again == 0 and proc.poll() is None
+        found = attack_incidents()
+        ok = was_stopped(found) and again == 0 and proc.poll() is None
+        for i in found if not ok else [i for i in found if i["state"] == "stopped"]:
+            print(json.dumps(request(f"/api/incidents/{i['id']}"), indent=2))
+        print(f"{len(found)} incident(s):", ", ".join(i["state"] for i in reversed(found)) or "none")
     finally:
         kill_tree(proc)
         log = work / "client.log"
