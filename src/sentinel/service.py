@@ -306,6 +306,13 @@ class AgentService:
                 time.sleep(SETTLE_AFTER_RESTART)
             return self.attack.launch(rate, stealth)
 
+    def main_folder(self, files: Iterable[str]) -> str:
+        """Name of the protected folder most of ``files`` are in, for messages."""
+        names = {self.attack.sandbox: "the demo sandbox",
+                 **{p.resolve(): p.name or str(p) for p in self.cfg.watch_paths}}
+        hits = [name for f in files for root, name in names.items() if root in Path(f).parents]
+        return max(set(hits), key=hits.count) if hits else "a protected folder"
+
     # -- status --------------------------------------------------------------
     def _count_loop(self) -> None:
         while not self._closed.is_set():

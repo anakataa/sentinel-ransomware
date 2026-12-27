@@ -13,7 +13,7 @@ import pytest
 from sentinel import incidents
 from sentinel.__main__ import build_parser
 from sentinel.audit import AuditLog
-from sentinel.client import app, autostart, report
+from sentinel.client import app, autostart, notify, report, tray
 from sentinel.dashboard import UI_DIR, serve
 from sentinel.service import AgentService
 from test_client_api import write_incident
@@ -137,3 +137,114 @@ def test_autostart(tmp_path, monkeypatch):
 def test_cli_accepts_client():
     args = build_parser().parse_args(["client", "--minimized", "--port", "9000"])
     assert args.command == "client" and args.minimized and args.port == 9000 and args.config is None
+
+
+# -- tray and notifications, with fakes instead of a desktop ----------------------
+
+class FakeTray:
+    def __init__(self):
+        self.alert, self.refreshed, self.stopped = False, 0, False
+
+    def start(self):
+        pass
+
+    def set_alert(self, alert):
+        self.alert = alert
+
+    def refresh(self):
+        self.refreshed += 1
+
+    def stop(self):
+        self.stopped = True
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.shown = []
+
+    def show(self, title, text, incident_id):
+        self.shown.append((title, text, incident_id))
+
+
+class FakeWindow:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        return lambda *args: self.calls.append((name, *args))
+
+
+@pytest.fixture
+def desktop(tmp_path):
+    docs = tmp_path / "Documents"
+    docs.mkdir()
+    (tmp_path / "config.yaml").write_text(json.dumps({"watch_paths": [str(docs)]}))
+    a = app.ClientApp(tmp_path / "config.yaml", port=0)
+    a.tray, a.notifier, a.window = FakeTray(), FakeNotifier(), FakeWindow()
+    threading.Thread(target=a.httpd.serve_forever, daemon=True).start()
+    a.service.start()
+    yield a, docs
+    a.close()
+    assert a.tray.stopped and a.service.agent is None
+
+
+def test_stopped_attack_is_announced_until_opened(desktop):
+    a, docs = desktop
+    vid = write_incident(a.service.audit, time.time(), extra=False)
+    a.service.audit.write("INFO", "incident", "incident details", details={
+        "files": [str(docs / "a.locked"), str(docs / "sub" / "b.locked")], "files_changed": 2})
+    a.announce(vid)
+    assert a.tray.alert
+    assert a.notifier.shown == [
+        ("Ransomware stopped", "Sentinel stopped evil.exe while it was encrypting files in Documents.", vid)]
+    a.show(vid)  # the toast's "View details" button
+    assert not a.tray.alert
+    assert a.window.calls == [("show",), ("restore",), ("evaluate_js", f"showIncident({vid})")]
+
+
+def test_alert_only_verdict_turns_tray_red_without_toast(desktop):
+    a, _ = desktop
+    a.announce(write_incident(a.service.audit, time.time(), action=None, reason="ambiguous"))
+    assert a.tray.alert and a.notifier.shown == []
+
+
+def test_pause_and_resume_from_the_tray(desktop):
+    a, _ = desktop
+    a.toggle_pause()
+    assert a.service.mode == "watch-only" and not a.service.agent.mitigator.enabled
+    a.toggle_pause()
+    assert a.service.mode == "protect" and a.service.agent.mitigator.enabled
+    assert a.tray.refreshed == 2
+
+
+def test_closing_hides_until_quit(desktop):
+    a, _ = desktop
+    assert a._closing() is False and a.window.calls == [("hide",)]
+    assert a.service.agent is not None
+    a.quit()
+    assert a._closing() is None and a.window.calls[-1] == ("destroy",)
+
+
+def test_closing_without_tray_really_closes(desktop):
+    a, _ = desktop
+    fake, a.tray = a.tray, None
+    assert a._closing() is None
+    a.tray = fake
+
+
+def test_missing_gui_packages_are_not_fatal(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "pystray", None)
+    monkeypatch.setitem(sys.modules, "windows_toasts", None)
+    monkeypatch.setattr(notify.shutil, "which", lambda _: None)
+    actions = tray.TrayActions(open=print, toggle_pause=print, is_paused=bool, quit=print)
+    assert tray.create(actions) is None
+    assert notify.create(print, tmp_path / "x.png") is None
+
+
+def test_shield_icons_differ():
+    pytest.importorskip("PIL")
+    ok, alert = tray.shield(False, 32), tray.shield(True, 32)
+    assert ok.size == (32, 32)
+    for image, colour in ((ok, (0xD4, 0xF2, 0x5E)), (alert, (0xFF, 0x7A, 0x52))):
+        assert all(abs(a - b) <= 3 for a, b in zip(image.getpixel((16, 4)), colour))  # resampling rounds
+    assert ok.getpixel((0, 31))[3] == 0  # transparent corner

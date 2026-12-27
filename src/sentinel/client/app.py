@@ -1,6 +1,7 @@
-"""`sentinel client` — the agent, its local API and the native window.
+"""`sentinel client` — the agent, its local API, the native window and the tray.
 
-One instance per port: a second launch asks the running one to show its
+Closing the window hides it; the agent keeps running until "Quit" in the tray
+menu. One instance per port: a second launch asks the running one to show its
 window and exits.
 """
 
@@ -18,7 +19,7 @@ from typing import Any
 from .. import incidents
 from ..dashboard import serve
 from ..service import AgentService, data_dir
-from . import autostart, report
+from . import autostart, notify, report, tray
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +89,15 @@ class NativeApi:
         return autostart.is_enabled()
 
 
+def _session_ending() -> bool:
+    """Windows is signing out or shutting down: don't hold it up by hiding."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))  # SM_SHUTTINGDOWN
+
+
 class ClientApp:
     def __init__(self, config_path: Path, port: int, minimized: bool = False,
                  explicit_config: Path | None = None) -> None:
@@ -97,7 +107,12 @@ class ClientApp:
         self.service = AgentService(config_path)
         self.httpd = serve(self.service.db, self.service.attack.sandbox, port, service=self.service)
         self.window: Any = None
+        self.tray: tray.Tray | None = None
+        self.notifier: notify.Notifier | None = None
         self.quitting = False
+        self.service.on_show = self.show
+        self.service.on_incident.append(self._on_incident)
+        self.service.on_change.append(self._on_change)
 
     @property
     def url(self) -> str:
@@ -107,24 +122,66 @@ class ClientApp:
         """Blocks until the user quits. Must run on the main thread."""
         import webview
 
+        self.tray = tray.create(tray.TrayActions(
+            open=self.show, toggle_pause=self.toggle_pause, quit=self.quit,
+            is_paused=lambda: self.service.mode == "watch-only"))
+        self.notifier = notify.create(self.show, self._icon_file())
         threading.Thread(target=self.httpd.serve_forever, name="api", daemon=True).start()
         threading.Thread(target=self.service.start, name="agent-start", daemon=True).start()
         self.window = webview.create_window(
             "Sentinel", self.url, js_api=NativeApi(self), width=1296, height=839, min_size=(960, 640),
-            background_color=BACKGROUND, hidden=self.minimized)
+            background_color=BACKGROUND, hidden=self.minimized and self.tray is not None)
         self.window.events.closing += self._closing
-        self.service.on_show = self.show
+        if self.tray is not None:
+            self.tray.start()
         try:
             webview.start()
         finally:
             self.close()
 
+    def _icon_file(self) -> Path:
+        """Toasts load their icon from disk, long after a one-file build unpacked itself."""
+        path = self.service.config_path.parent / "sentinel.png"
+        try:
+            tray.shield(alert=False, size=128).save(path)
+        except (ImportError, OSError) as exc:
+            log.warning("could not write %s: %s", path, exc)
+        return path
+
     def _closing(self) -> bool | None:
-        return None
+        """Window closed by the user: keep protecting from the tray."""
+        if self.quitting or self.tray is None or _session_ending():
+            return None
+        self.window.hide()
+        return False
+
+    def _on_incident(self, incident_id: int) -> None:
+        # Called on the agent's analysis thread, which must not wait for the desktop.
+        threading.Thread(target=self.announce, args=(incident_id,), name="announce", daemon=True).start()
+
+    def announce(self, incident_id: int) -> None:
+        """Red tray icon for every incident; a toast if a process was stopped."""
+        incident = incidents.get_incident(self.service.db, incident_id)
+        if incident is None:
+            return
+        if self.tray is not None:
+            self.tray.set_alert(True)
+        if incident["state"] == "stopped" and self.notifier is not None:
+            folder = self.service.main_folder(incident["affected_files"] or [])
+            self.notifier.show(notify.TITLE, notify.incident_text(incident["process"], folder), incident_id)
+
+    def _on_change(self) -> None:
+        if self.tray is not None:
+            self.tray.refresh()
+
+    def toggle_pause(self) -> None:
+        self.service.update_config({"mode": "protect" if self.service.mode == "watch-only" else "watch-only"})
 
     def show(self, incident_id: int | None = None) -> None:
         if self.window is None:
             return
+        if self.tray is not None:
+            self.tray.set_alert(False)
         self.window.show()
         self.window.restore()
         if incident_id is not None:
@@ -136,6 +193,8 @@ class ClientApp:
             self.window.destroy()
 
     def close(self) -> None:
+        if self.tray is not None:
+            self.tray.stop()
         self.httpd.shutdown()
         self.httpd.server_close()
         self.service.stop()
@@ -168,7 +227,9 @@ def main(config: str | None = None, port: int = 8765, minimized: bool = False) -
     try:
         import webview  # noqa: F401
     except ImportError:
-        return _fatal('the desktop client needs extra packages: pip install "sentinel-agent[client]"')
+        return _fatal("this is the command-line build; start Sentinel.exe for the desktop client"
+                      if getattr(sys, "frozen", False) else
+                      'the desktop client needs extra packages: pip install "sentinel-agent[client]"')
     _setup_logging(path.parent)
     try:
         app = ClientApp(path, port, minimized, explicit_config=path if config else None)
