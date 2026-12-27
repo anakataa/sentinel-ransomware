@@ -7,9 +7,18 @@ and serves ``dashboard/sentinel_dashboard.html`` plus a small JSON API:
     GET  /api/state?since=<id>   new audit events, recent metrics, attack + sandbox state
     POST /api/attack             launch scripts/mock_ransomware.py against the sandbox
     POST /api/reset              regenerate the sandbox's synthetic documents
+    GET  /api/incidents[/<id>]   verdicts, and one verdict in detail
+    GET  /api/activity?limit=    recent audit rows
 
-Binds to 127.0.0.1 only. POSTs require an ``X-Sentinel-Demo`` header: a
-custom header forces a CORS preflight, which this server never grants,
+With an ``AgentService`` (the desktop client) it also serves:
+
+    GET  /api/status             agent state, folders, bait files, thresholds
+    POST /api/config             folders / mode / thresholds; restarts the agent
+    POST /api/trust              add a program to the whitelist ("remove": true undoes it)
+    POST /api/show               bring the running client's window to the front
+
+Binds to 127.0.0.1 only. The two demo POSTs require an ``X-Sentinel-Demo``
+header, the others ``X-Sentinel-Client``: a custom header forces a CORS preflight, which this server never grants,
 so other web pages can't trigger the simulator. The Host header is
 checked against localhost to defeat DNS rebinding.
 """
@@ -18,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import subprocess
 import sys
@@ -26,10 +36,15 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 import psutil
+
+from . import incidents
+
+if TYPE_CHECKING:
+    from .service import AgentService
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +57,9 @@ DEFAULT_HTML = REPO_ROOT / "dashboard" / "sentinel_dashboard.html"
 MOCK = REPO_ROOT / "scripts" / "mock_ransomware.py"
 METRICS_WINDOW = 60.0      # seconds of telemetry returned on the first poll
 MAX_EVENTS = 200
+MAX_BODY = 64 * 1024
+DEMO_POSTS = ("/api/attack", "/api/reset")
+CLIENT_POSTS = ("/api/config", "/api/trust", "/api/show")
 
 
 class AttackRunner:
@@ -191,7 +209,7 @@ def _read_db(db: Path, since_id: int, since_ts: float | None) -> dict[str, Any]:
     return {"events": events, "metrics": metrics, "agent": agent, "threats_blocked": blocked}
 
 
-def make_handler(html: Path, db: Path, attack: AttackRunner):
+def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentService | None" = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "SentinelDashboard/0.1"
 
@@ -225,38 +243,92 @@ def make_handler(html: Path, db: Path, attack: AttackRunner):
                 since_ts = float(q["since_ts"][0]) if q.get("since_ts") else None
                 return self._json({**_read_db(db, since_id, since_ts), **attack.state(),
                                    "server_time": time.time()})
+            if url.path == "/api/status" and service is not None:
+                return self._json(service.status())
+            if url.path == "/api/incidents":
+                return self._json({"incidents": incidents.list_incidents(db)})
+            if url.path.startswith("/api/incidents/"):
+                raw = url.path.rsplit("/", 1)[1]
+                found = incidents.get_incident(db, int(raw)) if raw.isascii() and raw.isdigit() \
+                    and len(raw) < 19 else None
+                if found is not None:
+                    return self._json(found)
+            if url.path == "/api/activity":
+                raw = parse_qs(url.query).get("limit", ["100"])[0]
+                if not (raw.isascii() and raw.isdigit() and 1 <= int(raw[:9]) <= 1000 and len(raw) < 9):
+                    return self._json({"error": "limit must be 1..1000"}, HTTPStatus.BAD_REQUEST)
+                return self._json({"events": incidents.activity(db, int(raw))})
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            if not self._local_host() or self.headers.get("X-Sentinel-Demo") != "1":
+            path = urlparse(self.path).path
+            header = "X-Sentinel-Demo" if path in DEMO_POSTS else "X-Sentinel-Client"
+            length = self.headers.get("Content-Length") or "0"
+            fits = length.isascii() and length.isdigit() and int(length) <= MAX_BODY
+            # Read the body even if the request is refused: closing a socket with
+            # unread data resets the connection and the client never sees the 403.
+            raw = self.rfile.read(int(length)) if fits else b""
+            if not self._local_host() or self.headers.get(header) != "1":
                 return self._json({"error": "forbidden"}, HTTPStatus.FORBIDDEN)
-            length = int(self.headers.get("Content-Length") or 0)
+            if not fits:
+                return self._json({"error": "request too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             try:
-                body = json.loads(self.rfile.read(length) or b"{}")
+                body = json.loads(raw or b"{}")
             except ValueError:
-                body = {}
-            url = urlparse(self.path)
+                body = None if path in CLIENT_POSTS else {}
             try:
-                if url.path == "/api/attack":
-                    rate = max(0.0, min(500.0, float(body.get("rate", 20))))
-                    pid = attack.launch(rate, bool(body.get("stealth")))
-                    return self._json({"ok": True, "pid": pid})
-                if url.path == "/api/reset":
-                    attack.reset()
-                    return self._json({"ok": True})
-            except (RuntimeError, subprocess.CalledProcessError) as exc:
+                if path in DEMO_POSTS:
+                    return self._demo_post(path, body)
+                if path in CLIENT_POSTS and service is not None:
+                    return self._client_post(path, body)
+            except ValueError as exc:
+                return self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
                 return self._json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
             self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+        def _demo_post(self, path: str, body: Any) -> None:
+            if path == "/api/reset":
+                attack.reset()
+                return self._json({"ok": True})
+            body = body if isinstance(body, dict) else {}
+            rate = max(0.0, min(500.0, float(body.get("rate", 20))))
+            launch = attack.launch if service is None else service.launch_attack
+            self._json({"ok": True, "pid": launch(rate, bool(body.get("stealth")))})
+
+        def _client_post(self, path: str, body: Any) -> None:
+            assert service is not None
+            if not isinstance(body, dict):
+                raise ValueError("request body must be a JSON object")
+            if path == "/api/config":
+                service.update_config(body)
+            elif path == "/api/trust":
+                service.trust(body.get("process"), remove=body.get("remove") is True)
+            elif service.on_show is not None:
+                service.on_show()
+            self._json({"ok": True})
 
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second process bind a port that is in use.
+    allow_reuse_address = os.name != "nt"
+
+
 def serve(db: Path, sandbox: Path, port: int = 8765, html: Path = DEFAULT_HTML,
-          files: int = 300) -> ThreadingHTTPServer:
-    """Create (not start) the dashboard server; call ``serve_forever()`` on it."""
-    attack = AttackRunner(sandbox, files)
-    attack.ensure_sandbox()
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(html, Path(db).resolve(), attack))
-    httpd.daemon_threads = True
+          files: int = 300, service: "AgentService | None" = None) -> ThreadingHTTPServer:
+    """Create (not start) the dashboard server; call ``serve_forever()`` on it.
+
+    With ``service`` (desktop client) the client endpoints are enabled and the
+    service's own sandbox is used, created only when a demo is first run.
+    """
+    if service is None:
+        attack = AttackRunner(sandbox, files)
+        attack.ensure_sandbox()
+    else:
+        attack = service.attack
+    httpd = _Server(("127.0.0.1", port), make_handler(html, Path(db).resolve(), attack, service))
     httpd.attack = attack  # type: ignore[attr-defined]  # `sentinel demo` needs attack.owns
     return httpd

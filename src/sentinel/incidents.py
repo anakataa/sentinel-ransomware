@@ -1,0 +1,220 @@
+"""Incidents — verdicts read back from the audit log for the desktop client.
+
+An incident is one ``verdict`` row plus the rows around it: the signals that
+led to it, the ``mitigation`` that followed, and the ``incident`` row with
+affected files and peak values that ``service.ClientAgent`` adds. Databases
+written by plain ``sentinel run`` have no ``incident`` rows; those fields are
+then ``None``. Everything here opens the database read-only.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Iterable
+
+STOPPED = ("terminated", "killed")
+SIGNAL_LOOKBACK = 20.0     # correlation window + the time attribution may take
+RECENT = 24 * 3600.0       # the client is "protected" after a day without incidents
+SAME_ATTACK = 60.0         # an alert this soon after a stop doesn't hide the stop
+TRUSTED_MESSAGE = "program trusted"
+KINDS = ("velocity", "entropy", "canary")
+
+
+def _connect(db: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _row(r: sqlite3.Row) -> dict[str, Any]:
+    d = dict(r)
+    d["details"] = json.loads(d["details"]) if d["details"] else {}
+    return d
+
+
+def _summary(verdict: dict[str, Any], after: list[dict[str, Any]]) -> dict[str, Any]:
+    """``after``: mitigation/incident rows between this verdict and the next."""
+    details = verdict["details"]
+    action = next((r for r in after if r["category"] == "mitigation"), None)
+    extra = next((r["details"] for r in after if r["category"] == "incident"), {})
+    kind = action["message"].split(":", 1)[0] if action else None
+    reason = details.get("no_action_reason")
+    if kind == "monitor-only":
+        reason = "Watch-only mode is on, so no process was stopped"
+    elif kind and kind not in STOPPED:
+        reason = action["details"].get("error") or f"process could not be stopped ({kind})"
+    if kind in STOPPED:
+        state = "stopped"
+    elif reason:
+        state = "alert"
+    else:
+        state = "pending"  # the verdict is written just before the process is stopped
+    return {
+        "id": verdict["id"],
+        "time": verdict["ts"],
+        "state": state,
+        "process": verdict["process"],
+        "pid": verdict["pid"],
+        "action": kind,
+        "signals": details.get("signals", []),
+        "files_changed": extra.get("files_changed"),
+        "no_action_reason": reason,
+    }
+
+
+def list_incidents(db: Path, limit: int = 50) -> list[dict[str, Any]]:
+    """Newest first."""
+    if not db.exists():
+        return []
+    with closing(_connect(db)) as conn:
+        verdicts = [_row(r) for r in conn.execute(
+            "SELECT * FROM audit_log WHERE category='verdict' ORDER BY id DESC LIMIT ?", (limit,))]
+        if not verdicts:
+            return []
+        related = [_row(r) for r in conn.execute(
+            "SELECT * FROM audit_log WHERE category IN ('mitigation', 'incident') AND id > ? ORDER BY id",
+            (verdicts[-1]["id"],))]
+    result, upper = [], float("inf")
+    for v in verdicts:
+        result.append(_summary(v, [r for r in related if v["id"] < r["id"] < upper]))
+        upper = v["id"]
+    return result
+
+
+def current_incident(db: Path, now: float | None = None) -> dict[str, Any] | None:
+    """The incident the main window should show, or ``None`` for "protected".
+
+    The latest one of the last 24 h, except that a stop is not hidden by a
+    follow-up alert about the same attack. Incidents of a program the user has
+    trusted *since* are settled and don't count.
+    """
+    now = time.time() if now is None else now
+    recent = [i for i in list_incidents(db, 50) if now - i["time"] < RECENT]
+    if not recent:
+        return None
+    with closing(_connect(db)) as conn:
+        trusted = {(r["process"] or "").lower(): r["ts"] for r in conn.execute(
+            "SELECT process, ts FROM audit_log WHERE category='system' AND message=? ORDER BY id",
+            (TRUSTED_MESSAGE,))}
+    open_ = [i for i in recent if i["time"] > trusted.get((i["process"] or "").lower(), 0.0)]
+    if not open_:
+        return None
+    latest = open_[0]
+    if latest["state"] != "stopped":
+        for i in open_[1:]:
+            if i["state"] == "stopped" and latest["time"] - i["time"] < SAME_ATTACK:
+                return i
+    return latest
+
+
+def get_incident(db: Path, incident_id: int) -> dict[str, Any] | None:
+    if not db.exists():
+        return None
+    with closing(_connect(db)) as conn:
+        found = conn.execute("SELECT * FROM audit_log WHERE id=? AND category='verdict'", (incident_id,)).fetchone()
+        if found is None:
+            return None
+        v = _row(found)
+        prev = conn.execute("SELECT MAX(id) FROM audit_log WHERE category='verdict' AND id < ?",
+                            (incident_id,)).fetchone()[0] or 0
+        nxt = conn.execute("SELECT MIN(id) FROM audit_log WHERE category='verdict' AND id > ?",
+                           (incident_id,)).fetchone()[0] or 2**62
+        signals = [_row(r) for r in conn.execute(
+            "SELECT * FROM audit_log WHERE category='signal' AND id > ? AND id < ? AND ts > ? ORDER BY id",
+            (prev, incident_id, v["ts"] - SIGNAL_LOOKBACK))]
+        after = [_row(r) for r in conn.execute(
+            "SELECT * FROM audit_log WHERE category IN ('mitigation', 'incident') AND id > ? AND id < ? ORDER BY id",
+            (incident_id, nxt))]
+    result = _summary(v, after)
+    action = next((r for r in after if r["category"] == "mitigation"), None)
+    extra_row = next((r for r in after if r["category"] == "incident"), None)
+    extra = extra_row["details"] if extra_row else {}
+
+    # The signal that completes the quorum is logged right before the agent responds.
+    detected = signals[-1]["ts"] if signals else v["ts"]
+    peaks = dict(extra.get("peaks") or {})
+    for s in signals:
+        kind = s["message"].split(" ", 1)[0]
+        value = s["details"].get("value")
+        if value is not None and kind != "canary":
+            peaks[kind] = max(value, peaks.get(kind) or 0.0)
+    limits = extra.get("limits") or {}
+    result.update({
+        "detected": detected,
+        "stopped_after": action["ts"] - detected if action and result["state"] == "stopped" else None,
+        "signals": [{"kind": k, "triggered": k in v["details"].get("signals", []),
+                     "peak": peaks.get(k), "limit": limits.get(k)} for k in KINDS],
+        "bait_total": extra.get("bait_total"),
+        "stopped_process": {
+            "name": v["process"],
+            "pid": v["pid"],
+            "exe": (action["details"].get("exe") if action else None),
+            "signed": extra.get("signed"),
+        } if v["pid"] else None,
+        "affected_files": extra.get("files"),
+        "timeline": _timeline(v, signals, action, extra_row, result),
+    })
+    return result
+
+
+def _timeline(verdict: dict[str, Any], signals: Iterable[dict[str, Any]], action: dict[str, Any] | None,
+              extra: dict[str, Any] | None, incident: dict[str, Any]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+
+    def add(ts: float, text: str, highlight: bool = False) -> None:
+        items.append({"time": ts, "text": text, "highlight": highlight})
+
+    for s in signals:
+        kind, value = s["message"].split(" ", 1)[0], s["details"].get("value") or 0.0
+        name = Path((s["path"] or "").replace("\\", "/")).name
+        if kind == "canary":
+            add(s["ts"], f"Bait file {name} was changed")
+        elif kind == "entropy":
+            add(s["ts"], f"Entropy {value:.1f} in new file contents ({name})")
+        else:
+            add(s["ts"], f"File activity reached {value:.0f} files/s")
+    if verdict["pid"]:
+        add(verdict["ts"], f"Signals agree — writer identified as {verdict['process']} (PID {verdict['pid']})")
+    else:
+        add(verdict["ts"], "Signals agree — writer could not be identified")
+    if action and incident["state"] == "stopped":
+        add(action["ts"], f"Process {incident['action']}", True)
+    elif incident["no_action_reason"]:
+        add(action["ts"] if action else verdict["ts"], f"No process stopped: {incident['no_action_reason']}", True)
+    if extra is not None:
+        n = extra["details"].get("files_changed", 0)
+        when = " before stop" if incident["state"] == "stopped" else ""
+        add(extra["ts"], f"{n} file{'' if n == 1 else 's'} changed{when} · saved to audit log")
+    return items
+
+
+def activity(db: Path, limit: int = 100) -> list[dict[str, Any]]:
+    """Recent audit rows, newest first, without the internal ``incident`` rows."""
+    if not db.exists():
+        return []
+    with closing(_connect(db)) as conn:
+        return [_row(r) for r in conn.execute(
+            "SELECT * FROM audit_log WHERE category != 'incident' ORDER BY id DESC LIMIT ?", (limit,))]
+
+
+def recent_metrics(db: Path, seconds: float = 60.0) -> list[dict[str, Any]]:
+    """Telemetry of the last ``seconds``, reduced to the peak of each second."""
+    if not db.exists():
+        return []
+    with closing(_connect(db)) as conn:
+        rows = conn.execute(
+            "SELECT MAX(ts) AS ts, MAX(velocity) AS velocity, MAX(entropy) AS entropy FROM metrics"
+            " WHERE ts > ? GROUP BY CAST(ts AS INTEGER) ORDER BY ts", (time.time() - seconds,))
+        return [dict(r) for r in rows]
+
+
+def last_metrics(db: Path) -> dict[str, Any] | None:
+    if not db.exists():
+        return None
+    with closing(_connect(db)) as conn:
+        r = conn.execute("SELECT * FROM metrics ORDER BY ts DESC LIMIT 1").fetchone()
+        return dict(r) if r else None
