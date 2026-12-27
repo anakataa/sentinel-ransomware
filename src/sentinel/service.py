@@ -22,7 +22,7 @@ import psutil
 
 from . import __version__, config, incidents
 from .agent import Agent
-from .audit import AuditLog
+from .audit import AuditLog, AuditRecord
 from .canary import CanaryManager
 from .dashboard import AttackRunner
 from .decision import Signal, SignalKind, Verdict
@@ -32,6 +32,7 @@ from .signature import is_signed
 log = logging.getLogger(__name__)
 
 BURST_HORIZON = 15.0        # seconds of file changes kept for the incident record
+MAX_CARRIED = 100_000       # file changes kept from earlier alerts of the same attack
 MAX_FILES_STORED = 500      # paths kept per incident; the count is always complete
 COUNT_INTERVAL = 60.0       # seconds between recounts of the protected folders
 ALIVE_WITHIN = 3.0          # telemetry older than this means the agent hangs
@@ -89,6 +90,11 @@ class ClientAgent(Agent):
         self._attack = attack
         self._burst: deque[FileEvent] = deque()
         self._fired: deque[Signal] = deque()
+        # File changes of the alert-only verdicts just before, for the affected
+        # files of the next incident. Separate from ``_burst``: that one decides
+        # what may be stopped and gives the peak values.
+        self._carried: deque[FileEvent] = deque(maxlen=MAX_CARRIED)
+        self._carried_at = 0.0  # ``ts`` of the latest of those verdicts
         self.on_incident: list[Callable[[int], None]] = []
 
     def _may_stop(self, pid: int) -> bool:
@@ -114,28 +120,38 @@ class ClientAgent(Agent):
     def respond(self, verdict: Verdict) -> None:
         super().respond(verdict)
         verdict_id = self.audit.recent(1, category="verdict")[0].id
-        try:
-            self._write_incident(verdict_id)
-        except Exception:
-            log.exception("failed to record incident details")
-        self._burst.clear()
-        self._fired.clear()
-        for cb in self.on_incident:
-            cb(verdict_id)
-
-    def _write_incident(self, verdict_id: int) -> None:
+        mitigation = next(iter(self.audit.recent(1, category="mitigation")), None)
+        if mitigation is not None and mitigation.id < verdict_id:
+            mitigation = None  # belongs to an earlier verdict
         # Changes made before the stop but not consumed yet; ``handle`` will
         # discard them as backlog, so only look at them here.
         with self.listener.events.mutex:
             backlog = [e for e in self.listener.events.queue if e.timestamp < self._handled_until]
         events = [*self._burst, *backlog]
-        files = [p for p in affected_files(events) if not self.canary.is_canary(p)]
+        if verdict.ts - self._carried_at > incidents.SAME_ATTACK:
+            self._carried.clear()
+        try:
+            self._write_incident(verdict_id, events, mitigation)
+        except Exception:
+            log.exception("failed to record incident details")
+        if mitigation is not None and mitigation.message.split(":", 1)[0] in incidents.STOPPED:
+            self._carried.clear()
+        else:
+            self._carried.extend(events)
+            self._carried_at = verdict.ts
+        self._burst.clear()
+        self._fired.clear()
+        for cb in self.on_incident:
+            cb(verdict_id)
+
+    def _write_incident(self, verdict_id: int, events: list[FileEvent], mitigation: AuditRecord | None) -> None:
+        """``events``: the current burst. Only the affected files include carried ones."""
+        files = [p for p in affected_files([*self._carried, *events]) if not self.canary.is_canary(p)]
         baits = set(self.canary.files)
         hit = {p for e in events for p in (e.path, e.dest_path) if p in baits}
         hit |= {s.path for s in self._fired if s.kind is SignalKind.CANARY and s.path in baits}
         entropies = [s.value for s in self._fired if s.kind is SignalKind.ENTROPY]
-        mitigation = next(iter(self.audit.recent(1, category="mitigation")), None)
-        exe = mitigation.details.get("exe") if mitigation and mitigation.id > verdict_id else None
+        exe = mitigation.details.get("exe") if mitigation else None
         d = self.cfg.detection
         self.audit.write("INFO", "incident", "incident details", details={
             "verdict_id": verdict_id,
