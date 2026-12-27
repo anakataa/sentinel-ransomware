@@ -18,12 +18,21 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+client = [
+    "pywebview>=6",
+    "pystray>=0.19",
+    "Pillow>=10",
+    "windows-toasts>=1.1; sys_platform == 'win32'",
+]
 
 [project.scripts]
 sentinel = "sentinel.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"sentinel.client" = ["ui/*", "ui/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

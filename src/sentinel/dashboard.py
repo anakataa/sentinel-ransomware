@@ -15,6 +15,7 @@ With an ``AgentService`` (the desktop client) it also serves:
     GET  /api/status             agent state, folders, bait files, thresholds
     POST /api/config             folders / mode / thresholds; restarts the agent
     POST /api/trust              add a program to the whitelist ("remove": true undoes it)
+    GET  /client/                the client UI (src/sentinel/client/ui)
     POST /api/show               bring the running client's window to the front
 
 Binds to 127.0.0.1 only. The two demo POSTs require an ``X-Sentinel-Demo``
@@ -59,6 +60,12 @@ METRICS_WINDOW = 60.0      # seconds of telemetry returned on the first poll
 MAX_EVENTS = 200
 MAX_BODY = 64 * 1024
 DEMO_POSTS = ("/api/attack", "/api/reset")
+UI_DIR = Path(__file__).resolve().parent / "client" / "ui"
+UI_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8", ".woff2": "font/woff2"}
+# The client UI is fully local; the policy keeps it that way.
+UI_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self';"
+             " img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 CLIENT_POSTS = ("/api/config", "/api/trust", "/api/show")
 
 
@@ -209,18 +216,31 @@ def _read_db(db: Path, since_id: int, since_ts: float | None) -> dict[str, Any]:
     return {"events": events, "metrics": metrics, "agent": agent, "threats_blocked": blocked}
 
 
+def _ui_files() -> dict[str, Path]:
+    """URL path -> file. A fixed table, so no request can name another file."""
+    files = {f"/client/{p.relative_to(UI_DIR).as_posix()}": p
+             for p in UI_DIR.rglob("*") if p.suffix in UI_TYPES}
+    files["/client/"] = UI_DIR / "index.html"
+    return files
+
+
 def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentService | None" = None):
+    ui = _ui_files() if service is not None else {}
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "SentinelDashboard/0.1"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             log.debug("http: " + fmt, *args)
 
-        def _send(self, status: int, body: bytes, ctype: str) -> None:
+        def _send(self, status: int, body: bytes, ctype: str, policy: str | None = None) -> None:
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if policy:
+                self.send_header("Content-Security-Policy", policy)
             self.end_headers()
             self.wfile.write(body)
 
@@ -243,6 +263,9 @@ def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentServ
                 since_ts = float(q["since_ts"][0]) if q.get("since_ts") else None
                 return self._json({**_read_db(db, since_id, since_ts), **attack.state(),
                                    "server_time": time.time()})
+            if url.path in ui:
+                file = ui[url.path]
+                return self._send(200, file.read_bytes(), UI_TYPES[file.suffix], UI_POLICY)
             if url.path == "/api/status" and service is not None:
                 return self._json(service.status())
             if url.path == "/api/incidents":
@@ -313,6 +336,7 @@ def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentServ
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64  # a page load opens many connections at once; the default 5 drops some
     # On Windows SO_REUSEADDR lets a second process bind a port that is in use.
     allow_reuse_address = os.name != "nt"
 

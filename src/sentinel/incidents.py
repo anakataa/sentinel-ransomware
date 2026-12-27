@@ -187,7 +187,7 @@ def _timeline(verdict: dict[str, Any], signals: Iterable[dict[str, Any]], action
         add(action["ts"] if action else verdict["ts"], f"No process stopped: {incident['no_action_reason']}", True)
     if extra is not None:
         n = extra["details"].get("files_changed", 0)
-        when = " before stop" if incident["state"] == "stopped" else ""
+        when = " before stop" if incident["state"] == "stopped" else " so far"
         add(extra["ts"], f"{n} file{'' if n == 1 else 's'} changed{when} · saved to audit log")
     return items
 
