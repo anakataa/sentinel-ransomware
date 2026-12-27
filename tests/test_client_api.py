@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from sentinel import __version__, incidents
+from sentinel import __version__, config, incidents
 from sentinel.audit import AuditLog
 from sentinel.dashboard import serve
 from sentinel.event_listener import EventKind, FileEvent
@@ -270,6 +270,13 @@ def test_config_rejects_missing_and_nested_folders(client):
     assert status == 400 and "already covered" in reply["error"]
 
 
+def test_config_with_bom_from_the_installer(tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml.safe_dump({"watch_paths": [str(tmp_path / "Zdjęcia")]}, allow_unicode=True), encoding="utf-8-sig")
+    assert config.load(cfg).watch_paths == [tmp_path / "Zdjęcia"]
+    assert config.update_file(cfg, {"mitigation": {"enabled": False}}).watch_paths == [tmp_path / "Zdjęcia"]
+
+
 # -- trust ---------------------------------------------------------------------
 
 def test_trust_and_untrust(client):
@@ -288,7 +295,8 @@ def test_trust_and_untrust(client):
 
 # -- access control --------------------------------------------------------------
 
-@pytest.mark.parametrize("path", ["/api/config", "/api/trust", "/api/show", "/api/attack", "/api/reset", "/api/x"])
+@pytest.mark.parametrize("path", ["/api/config", "/api/trust", "/api/show", "/api/quit", "/api/attack", "/api/reset",
+                                  "/api/x"])
 def test_posts_need_the_right_header(shared_client, path):
     httpd = shared_client[0]
     wrong = CLIENT if path in ("/api/attack", "/api/reset") else DEMO
@@ -304,7 +312,8 @@ def test_refused_posts_always_get_an_answer(shared_client):
 
 @pytest.mark.parametrize("method, path", [
     ("GET", "/api/status"), ("GET", "/api/incidents"), ("GET", "/api/incidents/1"), ("GET", "/api/activity"),
-    ("POST", "/api/config"), ("POST", "/api/trust"), ("POST", "/api/show")])
+    ("POST", "/api/config"), ("POST", "/api/trust"), ("POST", "/api/show"),
+    ("POST", "/api/quit")])
 def test_foreign_host_is_rejected(shared_client, method, path):
     headers = {**CLIENT, "Host": "evil.example:8765"}
     assert request(shared_client[0], method, path, {} if method == "POST" else None, headers)[0] == 403

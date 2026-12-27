@@ -86,6 +86,19 @@ def test_second_launch_shows_the_first(httpd):
     assert app.show_running_instance(port) and shown.is_set()
 
 
+def test_quit_running_instance(httpd, monkeypatch):
+    server, service = httpd
+    port = server.server_address[1]
+    asked = threading.Event()
+    service.on_quit = asked.set
+    monkeypatch.setattr(app.psutil, "wait_procs", lambda procs, timeout: (procs, []))  # it is this process
+    assert app.main(port=port, stop=True) == 0 and asked.is_set()
+
+
+def test_quit_without_running_instance(tmp_path):
+    assert app.quit_running_instance(1)
+
+
 def test_other_program_on_the_port_is_not_sentinel(tmp_path):
     dash = serve(tmp_path / "a.db", tmp_path / "sandbox", port=0, files=5)  # plain dashboard, no client
     threading.Thread(target=dash.serve_forever, daemon=True).start()

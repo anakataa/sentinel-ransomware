@@ -58,7 +58,19 @@ Detection takes 0.03–0.06 s; stopping the process takes about 1 s because attr
 
 ## Quick start
 
-**Windows, no Python needed:** download `sentinel-windows-x64.zip` from the [latest release](https://github.com/anakataa/sentinel-ransomware/releases/latest), unzip, then:
+**Windows desktop client:** download `Sentinel-Setup-1.0.0.exe` from the [latest release](https://github.com/anakataa/sentinel-ransomware/releases/latest) and run it. It asks which folders to protect and whether to stop attacks or only watch, and needs no admin rights. Sentinel then runs in the tray; *Settings → Run demo attack* shows it stopping a harmless simulator.
+
+<div align="center">
+
+![Desktop client, normal state](assets/client-protected.png)
+
+![Desktop client after a stopped demo attack](assets/client-threat.png)
+
+</div>
+
+Windows SmartScreen may warn about an unsigned app: choose *More info → Run anyway*. Uninstalling removes the bait files and the autostart entry.
+
+**Command line, no Python needed:** download `sentinel-windows-x64.zip` from the same page, unzip, then:
 
 ```powershell
 .\sentinel.exe demo                                                   # safe sandbox + live dashboard
@@ -73,6 +85,8 @@ Detection takes 0.03–0.06 s; stopping the process takes about 1 s because attr
 git clone https://github.com/anakataa/sentinel-ransomware.git && cd sentinel-ransomware
 pip install -e ".[dev]"
 python -m sentinel demo
+
+pip install -e ".[client]" && python -m sentinel client               # desktop client
 ```
 
 `demo` creates its own sandbox of synthetic documents, opens the dashboard at `http://127.0.0.1:8765/` and lets you launch the simulator with a button. It only watches the sandbox and only ever stops the simulator it launched itself. Start on a real machine with `--monitor-only` for a day before enabling termination.
@@ -85,7 +99,7 @@ python scripts/vm/run_matrix.py --runs 3                  # evaluation matrix ->
 ```
 
 - **CI** ([`ci.yml`](.github/workflows/ci.yml)): tests on fresh Windows and Ubuntu VMs with Python 3.10 and 3.12, then the evaluation matrix on both, on every push.
-- **Release** ([`release.yml`](.github/workflows/release.yml)): on a `v*` tag, builds `sentinel.exe`, smoke-tests it on a clean Windows VM (demo → attack → stop) and publishes the release.
+- **Release** ([`release.yml`](.github/workflows/release.yml)): on a `v*` tag, builds the command-line and desktop executables and the installer, tests them on a clean Windows VM (attack → stop, install → update → uninstall) and publishes the release.
 - **Website** ([`pages.yml`](.github/workflows/pages.yml)): publishes `site/` to GitHub Pages.
 - **Manual VirtualBox runs:** [`docs/sandbox.md`](docs/sandbox.md).
 
@@ -96,10 +110,11 @@ The simulator `scripts/mock_ransomware.py` is harmless: it only operates inside 
 ```
 src/sentinel/        agent: event_listener, velocity, entropy, canary, decision,
                      attribution, mitigation, audit, config, agent, dashboard, CLI
+src/sentinel/client/ desktop client: window, tray icon, notifications, UI
 dashboard/           live dashboard (HTML + Chart.js)
-scripts/             mock_ransomware.py, vm/run_matrix.py, vm/smoke_exe.py
+scripts/             mock_ransomware.py, vm/run_matrix.py, vm/smoke_*.py
 tests/               unit and end-to-end tests
-packaging/           PyInstaller spec for sentinel.exe
+packaging/           PyInstaller spec for both executables, Inno Setup installer
 site/                download website
 docs/                results, testing guide, thesis card, original proposal
 .github/workflows/   CI, release, website

@@ -166,6 +166,7 @@ class AgentService:
         self.on_incident: list[Callable[[int], None]] = []
         self.on_change: list[Callable[[], None]] = []   # settings were applied
         self.on_show: Callable[[], None] | None = None  # second launch: show the window
+        self.on_quit: Callable[[], None] | None = None  # `client --quit`
         self._lock = threading.RLock()                  # serializes restarts and config writes
         self._counts: dict[Path, int] = {}
         self._recount = threading.Event()
@@ -346,6 +347,7 @@ class AgentService:
         return {
             "app": "sentinel-client",
             "version": __version__,
+            "pid": os.getpid(),
             "running": self.agent is not None,
             "responding": fresh,
             "error": self.error,

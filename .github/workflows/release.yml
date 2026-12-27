@@ -1,27 +1,48 @@
 # Builds the downloads the website links to and attaches them to a GitHub Release.
-# Trigger: push a tag, e.g.  git tag v0.1.0 && git push origin v0.1.0
+# Trigger: push a tag, e.g.  git tag v1.0.0 && git push origin v1.0.0
+# Pull requests that change the packaging build and test everything, but publish nothing.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: ["packaging/**", "scripts/vm/smoke_*.py", "src/sentinel/client/**", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 jobs:
   windows-exe:
-    name: Windows executable
+    name: Windows executables and installer
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install
-        run: python -m pip install . pyinstaller
-      - name: Build sentinel.exe
+        run: python -m pip install ".[client]" pyinstaller
+      - name: Build sentinel.exe and client/Sentinel.exe
         run: pyinstaller --noconfirm packaging/sentinel.spec
       - name: Smoke test on a clean Windows VM (demo + attack + kill)
         run: python scripts/vm/smoke_exe.py dist/sentinel.exe
+      - name: Smoke test of the desktop client
+        run: python scripts/vm/smoke_exe.py dist/client/Sentinel.exe --client
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = python -c "import sentinel; print(sentinel.__version__)"
+          if ($env:GITHUB_REF -like "refs/tags/v*" -and $env:GITHUB_REF -ne "refs/tags/v$version") {
+            throw "tag $env:GITHUB_REF does not match version $version"
+          }
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -Last 1
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          & $iscc.FullName "/DAppVersion=$version" packaging\installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install, update and uninstall on a clean Windows VM
+        shell: pwsh
+        run: python scripts/vm/smoke_installer.py (Get-Item dist/Sentinel-Setup-*.exe).FullName
       - name: Package
         shell: pwsh
         run: |
@@ -41,7 +62,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: sentinel-windows-x64.zip
+          path: |
+            sentinel-windows-x64.zip
+            dist/Sentinel-Setup-*.exe
 
   python-dist:
     name: Wheel and source package
@@ -70,7 +93,12 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      - run: find artifacts -type f
       - uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          files: |
+            artifacts/**/*.zip
+            artifacts/**/*.exe
+            artifacts/**/*.whl
+            artifacts/**/*.tar.gz
           generate_release_notes: true

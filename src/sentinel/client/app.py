@@ -16,6 +16,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import psutil
+
 from .. import incidents
 from ..dashboard import serve
 from ..service import AgentService, data_dir
@@ -44,6 +46,24 @@ def show_running_instance(port: int) -> bool:
     if not status or status.get("app") != "sentinel-client":
         return False
     return bool((_request(port, "POST", "/api/show") or {}).get("ok"))
+
+
+def quit_running_instance(port: int, timeout: float = 20.0) -> bool:
+    """Stop the client on ``port`` and wait until its files are released.
+
+    Used by the installer. True if none is running afterwards.
+    """
+    status = _request(port, "GET", "/api/status")
+    if not status or status.get("app") != "sentinel-client":
+        return True
+    try:
+        proc = psutil.Process(int(status["pid"]))
+        # A one-file build runs under a parent of the same name that cleans up after it.
+        waiting = [proc, *(p for p in [proc.parent()] if p and p.name() == proc.name() == "Sentinel.exe")]
+    except (psutil.Error, KeyError, ValueError):
+        waiting = []
+    _request(port, "POST", "/api/quit")
+    return not psutil.wait_procs(waiting, timeout=timeout)[1]
 
 
 def default_config() -> Path:
@@ -111,6 +131,7 @@ class ClientApp:
         self.notifier: notify.Notifier | None = None
         self.quitting = False
         self.service.on_show = self.show
+        self.service.on_quit = self.quit
         self.service.on_incident.append(self._on_incident)
         self.service.on_change.append(self._on_change)
 
@@ -220,7 +241,9 @@ def _fatal(message: str) -> int:
     return 1
 
 
-def main(config: str | None = None, port: int = 8765, minimized: bool = False) -> int:
+def main(config: str | None = None, port: int = 8765, minimized: bool = False, stop: bool = False) -> int:
+    if stop:
+        return 0 if quit_running_instance(port) else 1
     path = Path(config).resolve() if config else default_config()
     if show_running_instance(port):
         return 0

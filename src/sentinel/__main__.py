@@ -150,7 +150,7 @@ def cmd_client(args: argparse.Namespace) -> int:
     """Desktop client: agent, local API and native window in one process."""
     from .client import app
 
-    return app.main(args.config, args.port, args.minimized)
+    return app.main(args.config, args.port, args.minimized, args.quit)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -193,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     cli.add_argument("-c", "--config", help="YAML config (default: the per-user Sentinel folder)")
     cli.add_argument("--port", type=int, default=8765)
     cli.add_argument("--minimized", action="store_true", help="start hidden, for autostart")
+    cli.add_argument("--quit", action="store_true", help="stop the running client and exit")
     return parser
 
 

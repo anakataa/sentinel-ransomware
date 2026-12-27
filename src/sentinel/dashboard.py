@@ -17,6 +17,7 @@ With an ``AgentService`` (the desktop client) it also serves:
     POST /api/trust              add a program to the whitelist ("remove": true undoes it)
     GET  /client/                the client UI (src/sentinel/client/ui)
     POST /api/show               bring the running client's window to the front
+    POST /api/quit               stop the client (used by the installer)
 
 Binds to 127.0.0.1 only. The two demo POSTs require an ``X-Sentinel-Demo``
 header, the others ``X-Sentinel-Client``: a custom header forces a CORS preflight, which this server never grants,
@@ -66,7 +67,7 @@ UI_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-
 # The client UI is fully local; the policy keeps it that way.
 UI_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self';"
              " img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-CLIENT_POSTS = ("/api/config", "/api/trust", "/api/show")
+CLIENT_POSTS = ("/api/config", "/api/trust", "/api/show", "/api/quit")
 
 
 class AttackRunner:
@@ -327,9 +328,11 @@ def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentServ
                 service.update_config(body)
             elif path == "/api/trust":
                 service.trust(body.get("process"), remove=body.get("remove") is True)
-            elif service.on_show is not None:
+            elif path == "/api/show" and service.on_show is not None:
                 service.on_show()
             self._json({"ok": True})
+            if path == "/api/quit" and service.on_quit is not None:
+                service.on_quit()
 
     return Handler
 

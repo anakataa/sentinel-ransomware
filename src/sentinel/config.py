@@ -102,7 +102,7 @@ def load(path: str | os.PathLike[str] | None) -> Config:
         cfg = Config()
         validate(cfg)
         return cfg
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:  # the installer writes a BOM
         raw = yaml.safe_load(fh) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: top level must be a mapping")
@@ -133,7 +133,7 @@ def update_file(path: str | os.PathLike[str], changes: dict[str, Any]) -> Config
     target = Path(path)
     raw: Any = {}
     if target.exists():
-        raw = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
+        raw = yaml.safe_load(target.read_text(encoding="utf-8-sig")) or {}
         if not isinstance(raw, dict):
             raise ValueError(f"{path}: top level must be a mapping")
     for key, value in changes.items():
