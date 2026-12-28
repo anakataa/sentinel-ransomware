@@ -102,7 +102,7 @@ def load(path: str | os.PathLike[str] | None) -> Config:
         cfg = Config()
         validate(cfg)
         return cfg
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:  # the installer writes a BOM
         raw = yaml.safe_load(fh) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: top level must be a mapping")
@@ -121,3 +121,29 @@ def validate(cfg: Config) -> None:
         raise ValueError("confirmation_signals must be 1, 2 or 3")
     if cfg.canary.count < 0:
         raise ValueError("canary.count must be >= 0")
+
+
+def update_file(path: str | os.PathLike[str], changes: dict[str, Any]) -> Config:
+    """Merge ``changes`` into the YAML file at ``path`` and return the new config.
+
+    Only the given keys are replaced, one level deep for sections, so settings
+    the caller doesn't know about (and ``%VAR%`` placeholders) survive. The
+    result is validated before anything is written; the write is atomic.
+    """
+    target = Path(path)
+    raw: Any = {}
+    if target.exists():
+        raw = yaml.safe_load(target.read_text(encoding="utf-8-sig")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"{path}: top level must be a mapping")
+    for key, value in changes.items():
+        if isinstance(value, dict):
+            raw[key] = {**(raw.get(key) or {}), **value}
+        else:
+            raw[key] = value
+    cfg = from_dict(raw)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    os.replace(tmp, target)
+    return cfg

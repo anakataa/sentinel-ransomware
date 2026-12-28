@@ -12,10 +12,12 @@ from sentinel.agent import Agent
 from sentinel.audit import AuditLog
 
 MOCK = Path(__file__).resolve().parents[1] / "scripts" / "mock_ransomware.py"
-FILES = 400
-# Attack speed for the kill tests. Unbounded, the simulator finishes 400 files
-# in ~0.5 s on Linux (page cache), before the ~0.9 s attribution windows close;
-# that race is measured by scripts/vm/run_matrix.py, not asserted here.
+# Naming the culprit takes ~0.9 s after detection, and one verdict can fail to
+# (a background writer matches too, or the attack ends inside the window). The
+# attack must outlast several verdicts: 1600 files at 200/s take at least 8 s.
+# A late stop is still a failure: less than half may be encrypted. How faster
+# attacks fare is measured by scripts/vm/run_matrix.py, not asserted here.
+FILES = 1600
 RATE = "200"
 
 
@@ -60,9 +62,9 @@ def test_agent_detects_and_kills_mock_ransomware(tmp_path):
     actions = agent.audit.recent(50, category="mitigation")
     assert actions and actions[0].pid == worker_pid, [vars(a) for a in actions]
 
-    remaining = [p for p in sandbox.rglob("*.txt") if ".sentinel_canary" not in p.parts]
-    assert remaining, "every file was encrypted before the kill"
-    print(f"\nkilled after {FILES - len(remaining)}/{FILES} files encrypted")
+    encrypted = [p for p in sandbox.rglob("*.locked") if ".sentinel_canary" not in p.parts]
+    assert len(encrypted) < FILES / 2, f"stopped too late: {len(encrypted)}/{FILES} files encrypted"
+    print(f"\nkilled after {len(encrypted)}/{FILES} files encrypted")
 
 
 def test_monitor_only_alerts_without_killing(tmp_path):

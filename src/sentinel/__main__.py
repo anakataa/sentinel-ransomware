@@ -5,6 +5,7 @@
     python -m sentinel audit [-n 20] [--category verdict]
     python -m sentinel dashboard [--port 8765] [--sandbox sandbox]
     python -m sentinel demo      [--port 8765] [--sandbox sandbox] [--monitor-only]
+    python -m sentinel client    [-c config.yaml] [--port 8765] [--minimized]
 """
 
 from __future__ import annotations
@@ -145,6 +146,13 @@ def cmd_audit(args: argparse.Namespace, cfg: config.Config) -> int:
     return 0
 
 
+def cmd_client(args: argparse.Namespace) -> int:
+    """Desktop client: agent, local API and native window in one process."""
+    from .client import app
+
+    return app.main(args.config, args.port, args.minimized, args.quit)
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("-c", "--config", default="config.yaml", help="YAML config (default: config.yaml)")
@@ -180,6 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "demo":
             p.add_argument("--monitor-only", action="store_true", help="detect and log, never terminate")
         p.set_defaults(func=func)
+
+    cli = sub.add_parser("client", help="desktop client (needs the 'client' extra)")
+    cli.add_argument("-c", "--config", help="YAML config (default: the per-user Sentinel folder)")
+    cli.add_argument("--port", type=int, default=8765)
+    cli.add_argument("--minimized", action="store_true", help="start hidden, for autostart")
+    cli.add_argument("--quit", action="store_true", help="stop the running client and exit")
     return parser
 
 
@@ -205,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     logging.basicConfig(level="DEBUG" if args.verbose else "INFO",
                         format="%(asctime)s %(levelname)-8s %(name)s: %(message)s")
+    if args.command == "client":  # finds and loads its own config
+        return cmd_client(args)
     cfg = _load(args)
     if not args.verbose:
         logging.getLogger().setLevel(cfg.log_level)
