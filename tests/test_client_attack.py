@@ -8,6 +8,9 @@ from sentinel import incidents
 from sentinel.service import AgentService
 
 
+FILES = 500  # at 100/s at least 5 s: several verdicts, see test_end_to_end.FILES
+
+
 def _run_attack(service: AgentService) -> list[dict]:
     """All incidents of one demo attack. There can be several: on a busy machine
     a verdict may find the attribution ambiguous, and the next one settles it."""
@@ -29,19 +32,20 @@ def test_demo_attack_is_stopped_then_trusted(tmp_path):
     cfg = tmp_path / "data" / "config.yaml"
     cfg.parent.mkdir()
     cfg.write_text(yaml.safe_dump({"watch_paths": [str(docs)]}))
-    service = AgentService(cfg, files=300)
+    service = AgentService(cfg, files=FILES)
     service.start()
     try:
         found = _run_attack(service)
         stopped = [i for i in found if i["state"] == "stopped"]
         assert len(stopped) == 1, found
         first = stopped[0]
-        assert 0 < first["files_changed"] < 300
+        assert 0 < first["files_changed"] < FILES / 2, "stopped too late"
         assert first["files_changed"] == len(first["affected_files"])
         assert all(str(service.attack.sandbox) in f for f in first["affected_files"])
         assert not any(".sentinel_canary" in f for f in first["affected_files"])
         assert first["stopped_process"]["exe"] and first["stopped_after"] > 0
         on_disk = service.attack.state()["attack"]["encrypted_by_attack"]
+        assert on_disk < FILES / 2, "stopped too late"
         assert abs(first["files_changed"] - on_disk) <= 5, (first["files_changed"], on_disk)
         assert service.status()["incident"]["id"] == first["id"]
 

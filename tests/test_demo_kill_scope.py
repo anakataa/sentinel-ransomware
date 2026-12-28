@@ -22,6 +22,11 @@ from sentinel.audit import AuditLog
 from sentinel.dashboard import MOCK, AttackRunner
 from sentinel.decision import Signal, SignalKind, Verdict
 
+# Long enough for several verdicts, see test_end_to_end.FILES.
+RATE = 200
+KILLED_FILES = 1600     # must be stopped before half of them are encrypted
+COMPLETED_FILES = 1000  # runs to the end, at least 5 s
+
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
 
 
@@ -90,7 +95,7 @@ def test_kill_filter_blocks_out_of_scope_culprit(tmp_path, sleepers, monkeypatch
 def test_demo_kills_dashboard_attack(tmp_path):
     """Full demo wiring, active mode: the Launch-attack simulator gets killed."""
     sandbox = tmp_path / "sandbox"
-    runner = AttackRunner(sandbox, files=300)
+    runner = AttackRunner(sandbox, files=KILLED_FILES)
     runner.ensure_sandbox()
     agent = _agent(tmp_path, sandbox, kill_filter=runner.owns)
     agent.cfg.canary.enabled = True
@@ -99,7 +104,7 @@ def test_demo_kills_dashboard_attack(tmp_path):
     agent.start()
     try:
         time.sleep(1.0)
-        runner.launch(rate=200, stealth=False)  # see test_end_to_end.RATE
+        runner.launch(rate=RATE, stealth=False)
         deadline = time.time() + 60
         while runner.running() and time.time() < deadline:
             time.sleep(0.2)
@@ -109,21 +114,21 @@ def test_demo_kills_dashboard_attack(tmp_path):
     assert killed.is_set(), [vars(r) for r in agent.audit.recent(20)]
     if os.name == "nt":  # POSIX: psutil.wait_procs in this process reaps the child first
         assert state["attack"]["returncode"] != 0
-    assert state["attack"]["encrypted_by_attack"] < 300
-    print(f"\ndemo attack killed after {state['attack']['encrypted_by_attack']}/300 files")
+    assert state["attack"]["encrypted_by_attack"] < KILLED_FILES / 2, "stopped too late"
+    print(f"\ndemo attack killed after {state['attack']['encrypted_by_attack']}/{KILLED_FILES} files")
 
 
 def test_demo_does_not_kill_attack_launched_elsewhere(tmp_path):
     """The same simulator started outside the dashboard is alert-only."""
     sandbox = tmp_path / "sandbox"
-    runner = AttackRunner(sandbox, files=150)
+    runner = AttackRunner(sandbox, files=COMPLETED_FILES)
     runner.ensure_sandbox()                              # dashboard idle: owns nothing
     agent = _agent(tmp_path, sandbox, kill_filter=runner.owns)
     agent.cfg.canary.enabled = True
     agent.start()
     try:
         time.sleep(1.0)
-        proc = subprocess.run([sys.executable, str(MOCK), "encrypt", "--target", str(sandbox), "--rate", "200"],
+        proc = subprocess.run([sys.executable, str(MOCK), "encrypt", "--target", str(sandbox), "--rate", str(RATE)],
                               capture_output=True, text=True, timeout=60)
         time.sleep(1.5)                                  # let a pending verdict finish
     finally:
