@@ -181,6 +181,7 @@ class AgentService:
         self.error: str | None = None
         self.on_incident: list[Callable[[int], None]] = []
         self.on_change: list[Callable[[], None]] = []   # settings were applied
+        self.on_resolved: list[Callable[[], None]] = []  # an incident was marked as resolved
         self.on_show: Callable[[], None] | None = None  # second launch: show the window
         self.on_quit: Callable[[], None] | None = None  # `client --quit`
         self._lock = threading.RLock()                  # serializes restarts and config writes
@@ -281,6 +282,16 @@ class AgentService:
                 if len(others) == len(names):
                     self._apply({"mitigation": {"whitelist": [*names, name]}})
                 self.audit.write("INFO", "system", incidents.TRUSTED_MESSAGE, process=name)
+
+    def dismiss(self, incident_id: Any) -> None:
+        """Mark an incident and all earlier ones as resolved. Nothing is deleted or trusted."""
+        if type(incident_id) is not int or not 0 < incident_id < 2**63 \
+                or incidents.get_incident(self.db, incident_id) is None:
+            raise ValueError("unknown incident")
+        self.audit.write("INFO", "system", incidents.RESOLVED_MESSAGE, details={
+            "incident_id": incident_id, "through": incidents.last_settled_with(self.db, incident_id)})
+        for cb in self.on_resolved:
+            cb()
 
     def _apply(self, changes: dict[str, Any]) -> None:
         with self._lock:
@@ -398,6 +409,7 @@ class AgentService:
             "trusted": list(self.cfg.mitigation.whitelist),
             "attack_running": self.attack.running(),
             "incident": incidents.current_incident(self.db, now),
+            "recent_incident": incidents.any_recent(self.db, now),
             "server_time": now,
         }
 

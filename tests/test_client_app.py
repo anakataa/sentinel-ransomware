@@ -221,6 +221,17 @@ def test_alert_only_verdict_turns_tray_red_without_toast(desktop):
     assert a.tray.alert and a.notifier.shown == []
 
 
+def test_tray_is_normal_again_once_everything_is_resolved(desktop):
+    a, _ = desktop
+    first = write_incident(a.service.audit, time.time() - 300)
+    second = write_incident(a.service.audit, time.time())
+    a.announce(second)
+    a.service.dismiss(first)
+    assert a.tray.alert  # the second one is still open
+    a.service.dismiss(second)
+    assert not a.tray.alert
+
+
 def test_toast_icon_of_an_older_version_is_replaced(desktop):
     Image = pytest.importorskip("PIL.Image")
     a, _ = desktop

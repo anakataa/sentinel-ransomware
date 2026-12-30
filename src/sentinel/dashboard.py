@@ -15,6 +15,7 @@ With an ``AgentService`` (the desktop client) it also serves:
     GET  /api/status             agent state, folders, bait files, thresholds
     POST /api/config             folders / mode / thresholds; restarts the agent
     POST /api/trust              add a program to the whitelist ("remove": true undoes it)
+    POST /api/dismiss            mark an incident ("id") and all earlier ones as resolved
     GET  /client/                the client UI (src/sentinel/client/ui)
     POST /api/show               bring the running client's window to the front
     POST /api/quit               stop the client (used by the installer)
@@ -67,7 +68,7 @@ UI_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-
 # The client UI is fully local; the policy keeps it that way.
 UI_POLICY = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self';"
              " img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
-CLIENT_POSTS = ("/api/config", "/api/trust", "/api/show", "/api/quit")
+CLIENT_POSTS = ("/api/config", "/api/trust", "/api/dismiss", "/api/show", "/api/quit")
 
 
 class AttackRunner:
@@ -328,6 +329,8 @@ def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentServ
                 service.update_config(body)
             elif path == "/api/trust":
                 service.trust(body.get("process"), remove=body.get("remove") is True)
+            elif path == "/api/dismiss":
+                service.dismiss(body.get("id"))
             elif path == "/api/show" and service.on_show is not None:
                 service.on_show()
             self._json({"ok": True})
