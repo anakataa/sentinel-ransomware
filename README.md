@@ -85,7 +85,7 @@ Simulated attack on 400 documents, 3 runs per speed, on clean virtual machines:
 | 400 files/s | stopped, 57 % lost | stopped, 58 % lost |
 | no speed limit (about 650–850 files/s) | detected, not stopped | detected, not stopped |
 
-The first signal fires after 0.03–0.06 s, and the process is stopped after about 1 s. Idle use is 0.1–0.5 % CPU and about 25 MB of memory. Editing, copying and zipping files raised no alerts. Method and full data: [docs/results.md](docs/results.md).
+The first signal fires after 0.03–0.06 s, and the process is stopped after about 1 s. Idle use is 0.1–0.5 % CPU. The agent without a window takes about 25 MB of memory; the desktop app takes about 120 MB, not counting the Microsoft Edge WebView2 processes that draw its window. Editing, copying and zipping files raised no alerts. Method and full data: [docs/results.md](docs/results.md).
 
 ## Limitations
 
@@ -118,7 +118,7 @@ pip install -e ".[dev,client]"
 
 python -m sentinel client                   # desktop app
 python -m sentinel demo                     # browser demo
-python -m pytest                            # 156 automated tests
+python -m pytest                            # 160 automated tests
 python scripts/vm/run_matrix.py --runs 3    # repeats the measurements above
 ```
 

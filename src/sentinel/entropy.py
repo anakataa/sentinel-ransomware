@@ -10,10 +10,53 @@ distinct high-entropy writes inside ``window`` seconds.
 
 from __future__ import annotations
 
+import io
 import math
+import os
+import sys
 import time
 from collections import Counter, deque
 from pathlib import Path
+from typing import BinaryIO
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _INVALID_HANDLE = wintypes.HANDLE(-1).value
+    _GENERIC_READ = 0x80000000
+    _SHARE_ALL = 0x1 | 0x2 | 0x4  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    _OPEN_EXISTING = 3
+
+    def _open_shared(path: Path) -> BinaryIO:
+        """Open for reading without getting in the way of other programs.
+
+        ``open()`` doesn't allow a file to be renamed or deleted meanwhile, so
+        sampling a new file broke programs that write a temporary file and
+        rename it at once (measured: up to 17 of 40 ``git switch`` failed).
+        """
+        handle = _kernel32.CreateFileW(str(path), _GENERIC_READ, _SHARE_ALL, None, _OPEN_EXISTING, 0, None)
+        if handle == _INVALID_HANDLE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+        try:
+            return io.FileIO(fd, "rb")  # owns the descriptor, and with it the handle
+        except BaseException:
+            os.close(fd)
+            raise
+else:
+    def _open_shared(path: Path) -> BinaryIO:
+        return open(path, "rb")
 
 
 def shannon_entropy(data: bytes) -> float:
@@ -31,7 +74,7 @@ def sample_file(path: Path, sample_bytes: int = 4096) -> bytes | None:
     gone or locked — normal while a process is still writing it.
     """
     try:
-        with open(path, "rb") as fh:
+        with _open_shared(path) as fh:
             fh.seek(0, 2)
             size = fh.tell()
             fh.seek(max(0, (size - sample_bytes) // 2))

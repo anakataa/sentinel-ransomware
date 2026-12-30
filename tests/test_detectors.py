@@ -1,7 +1,9 @@
 import os
+import sys
 
 import pytest
 
+from sentinel import entropy
 from sentinel.entropy import EntropyDetector, sample_file, shannon_entropy
 from sentinel.velocity import VelocityDetector
 
@@ -53,6 +55,57 @@ def test_sample_file_reads_middle(tmp_path):
     f.write_bytes(b"A" * 1000 + b"B" * 1000 + b"C" * 1000)
     assert sample_file(f, 1000) == b"B" * 1000
     assert sample_file(tmp_path / "missing", 10) is None
+
+
+class WhileOpen(int):
+    """A ``sample_bytes`` that runs ``action`` while ``sample_file`` has the file open."""
+    def __rsub__(self, size):
+        self.action()
+        return size - int(self)
+
+
+@pytest.mark.parametrize("action", [
+    lambda new, old: new.rename(new.with_name("renamed")),
+    lambda new, old: new.unlink(),
+    lambda new, old: os.replace(new, old),   # how git and many editors save a file
+], ids=["rename", "delete", "replace"])
+def test_sampling_does_not_block_other_programs(tmp_path, action):
+    """Not covered: ``os.replace(old, new)``. Windows never lets it replace a file
+    that is open, however it was opened; only a POSIX rename (git 2.48+) can."""
+    new, old = tmp_path / "HEAD.lock", tmp_path / "HEAD"
+    new.write_bytes(b"new")
+    old.write_bytes(b"old")
+    size = WhileOpen(4096)
+    size.action = lambda: action(new, old)
+    assert sample_file(new, size) == b"new"  # None: the action was refused
+    assert sorted(p.name for p in tmp_path.iterdir()) != ["HEAD", "HEAD.lock"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows file sharing")
+def test_sampling_releases_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "a.bin"
+    path.write_bytes(b"data")
+
+    def exclusive():
+        """A handle nobody else may share; refused while any other is open."""
+        return entropy._kernel32.CreateFileW(str(path), entropy._GENERIC_READ, 0, None, 3, 0, None)
+
+    def fail(*args):
+        raise OSError("no descriptor left")
+
+    assert sample_file(path) == b"data"
+    for module, name in ((entropy.msvcrt, "open_osfhandle"), (entropy.io, "FileIO")):
+        with monkeypatch.context() as m:
+            m.setattr(module, name, fail)
+            assert sample_file(path) is None
+    handle = exclusive()
+    assert handle != entropy._INVALID_HANDLE
+    try:
+        assert sample_file(path) is None     # in use by another program
+    finally:
+        entropy._kernel32.CloseHandle(handle)
+    assert sample_file(path) == b"data"
+    assert sample_file(tmp_path) is None     # a folder
 
 
 def test_entropy_detector_needs_min_files(tmp_path):
