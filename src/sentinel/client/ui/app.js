@@ -177,7 +177,7 @@ function heroText() {
   if (incident) {
     const when = `${day(incident.time)} at ${clock(incident.time)}`;
     if (incident.state === "stopped") {
-      return ["Ransomware stopped", `${when} · ${incident.process} was ${incident.action} ${incident.stopped_after.toFixed(1)} s after detection`];
+      return ["Ransomware stopped", `${when} · ${incident.process} was ${incident.action} ${incident.stopped_after.toFixed(1)}\u00a0s after detection`];
     }
     if (incident.state === "pending") return ["Suspicious activity detected", `${when} · identifying the process…`];
     return ["Suspicious activity detected — no process stopped", `${when} · ${incident.no_action_reason}`];
@@ -188,8 +188,9 @@ function heroText() {
     return ["The agent is not responding", "Quit Sentinel from the tray and start it again"];
   }
   const watched = `${plural(s.folders.length, "folder")} watched`;
-  if (s.mode === "watch-only") return ["Watch-only mode", `No suspicious activity in the last 24 hours · ${watched} · nothing will be stopped`];
-  return ["You're protected", `No suspicious activity in the last 24 hours · ${watched}`];
+  const quiet = s.recent_incident ? "No open incidents" : "No suspicious activity in the last 24 hours";
+  if (s.mode === "watch-only") return ["Watch-only mode", `${quiet} · ${watched} · nothing will be stopped`];
+  return ["You're protected", `${quiet} · ${watched}`];
 }
 
 function renderProcess() {
@@ -227,6 +228,7 @@ function renderOverview() {
     text("#btn-files", n === null ? "See affected files" : `See ${plural(n, "affected file")}`);
     $("#btn-files").disabled = !incident.affected_files;
     $("#btn-back").hidden = pinned === null;
+    $("#btn-resolve").hidden = incident.resolved;
     renderProcess();
     fill($("#timeline"), incident.timeline, (items) => items.map((i) => el("li", {},
       el("span", { className: "time", textContent: precise(i.time) }),
@@ -348,6 +350,14 @@ $("#btn-report").onclick = () => act(async () => {
   el("a", { href: url, download: `sentinel-incident-${incident.id}.json` }).click();
   URL.revokeObjectURL(url);
 });
+
+$("#btn-resolve").onclick = () => {
+  const id = incident.id;
+  act(async () => {
+    await post("/api/dismiss", { id });
+    pinned = null;
+  });
+};
 
 $("#btn-trust").onclick = () => {
   const name = incident.stopped_process.name;

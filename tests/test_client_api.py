@@ -210,6 +210,44 @@ def test_current_incident_rules(tmp_path):
     log.close()
 
 
+def test_resolved_incident_is_no_longer_current(tmp_path):
+    log, now = AuditLog(tmp_path / "a.db"), time.time()
+    service = AgentService(tmp_path / "config.yaml")
+    service.db, service.audit = log.db_path, log
+    current = lambda: incidents.current_incident(log.db_path, now)  # noqa: E731
+    resolved = lambda i: incidents.get_incident(log.db_path, i)["resolved"]  # noqa: E731
+    old = write_incident(log, now - 900, process="old.exe")
+    stop = write_incident(log, now - 600)
+    follow_up = write_incident(log, now - 590, action=None, reason="too little written")
+    assert current()["id"] == stop and not resolved(stop)
+    service.dismiss(stop)
+    assert current() is None                                     # nor the alert hidden behind the stop
+    assert resolved(old) and resolved(stop) and resolved(follow_up)
+    newer = write_incident(log, now - 60)
+    assert current()["id"] == newer and not resolved(newer)
+    service.dismiss(old)                                         # doesn't reopen or resolve anything else
+    assert current()["id"] == newer and resolved(stop)
+    assert len(incidents.list_incidents(log.db_path)) == 4       # nothing is deleted
+    log.close()
+
+
+def test_dismiss(client):
+    httpd, service, _, cfg = client
+    vid = write_incident(service.audit, time.time() - 5)
+    agent, text = service.agent, cfg.read_text()
+    for bad in (None, "", str(vid), True, 1.0, 0, -1, vid + 1000, vid - 1, 2**70, [vid]):  # vid - 1: a signal
+        status, reply = request(httpd, "POST", "/api/dismiss", {"id": bad}, CLIENT)
+        assert (status, reply["error"]) == (400, "unknown incident"), bad
+    assert service.status()["incident"]["id"] == vid
+    assert request(httpd, "POST", "/api/dismiss", {"id": vid}, CLIENT) == (200, {"ok": True})
+    s = service.status()
+    assert s["incident"] is None and s["recent_incident"]
+    assert request(httpd, "GET", f"/api/incidents/{vid}")[1]["resolved"]
+    row = service.audit.recent(1, category="system")[0]
+    assert row.message == incidents.RESOLVED_MESSAGE and row.details["incident_id"] == vid
+    assert service.agent is agent and cfg.read_text() == text    # no restart, nothing trusted
+
+
 def test_activity(client):
     httpd, service, *_ = client
     write_incident(service.audit, time.time())
@@ -295,8 +333,8 @@ def test_trust_and_untrust(client):
 
 # -- access control --------------------------------------------------------------
 
-@pytest.mark.parametrize("path", ["/api/config", "/api/trust", "/api/show", "/api/quit", "/api/attack", "/api/reset",
-                                  "/api/x"])
+@pytest.mark.parametrize("path", ["/api/config", "/api/trust", "/api/dismiss", "/api/show", "/api/quit", "/api/attack",
+                                  "/api/reset", "/api/x"])
 def test_posts_need_the_right_header(shared_client, path):
     httpd = shared_client[0]
     wrong = CLIENT if path in ("/api/attack", "/api/reset") else DEMO
@@ -312,7 +350,7 @@ def test_refused_posts_always_get_an_answer(shared_client):
 
 @pytest.mark.parametrize("method, path", [
     ("GET", "/api/status"), ("GET", "/api/incidents"), ("GET", "/api/incidents/1"), ("GET", "/api/activity"),
-    ("POST", "/api/config"), ("POST", "/api/trust"), ("POST", "/api/show"),
+    ("POST", "/api/config"), ("POST", "/api/trust"), ("POST", "/api/dismiss"), ("POST", "/api/show"),
     ("POST", "/api/quit")])
 def test_foreign_host_is_rejected(shared_client, method, path):
     headers = {**CLIENT, "Host": "evil.example:8765"}

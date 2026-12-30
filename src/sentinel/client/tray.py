@@ -1,4 +1,4 @@
-"""Tray icon: green shield normally, red after an incident until the user looks."""
+"""Tray icon: green normally, red after an incident until the user looks."""
 
 from __future__ import annotations
 
@@ -30,33 +30,31 @@ class Tray(Protocol):
     def stop(self) -> None: ...
 
 
-def shield(alert: bool, size: int = 64) -> "Image":
-    """The shield from the mock-ups (24 x 24 path), filled so it reads at 16 px."""
+def icon(alert: bool, size: int = 64) -> "Image":
+    """App icon (64 x 64 grid): the 2-of-3 rule. Two linked signals and a hollow
+    one normally, all three linked after an incident."""
     from PIL import Image, ImageDraw
 
-    scale = 4 * size / 24  # drawn at 4x, then reduced for smooth edges
+    k = 4 * size / 64  # drawn at 4x, then reduced for smooth edges
     image = Image.new("RGBA", (4 * size, 4 * size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
 
-    def curve(p0, p1, p2, p3):
-        for i in range(17):
-            t = i / 16
-            yield tuple(((1 - t) ** 3 * a + 3 * (1 - t) ** 2 * t * b + 3 * (1 - t) * t * t * c + t**3 * d) * scale
-                        for a, b, c, d in zip(p0, p1, p2, p3))
+    def dot(x, y, r, fill):
+        draw.ellipse([(x - r) * k, (y - r) * k, (x + r) * k, (y + r) * k], fill=fill)
 
-    def line(*points):
-        draw.line([(x * scale, y * scale) for x, y in points], fill=DARK, width=round(2.6 * scale), joint="curve")
+    def link(x1, y1, x2, y2):
+        draw.line([(x1 * k, y1 * k), (x2 * k, y2 * k)], fill=DARK, width=round(7 * k))
 
-    outline = [(12 * scale, 1.5 * scale), (3 * scale, 4.9 * scale), (3 * scale, 11.5 * scale)]
-    outline += curve((3, 11.5), (3, 17.1), (6.8, 21.1), (12, 22.7))
-    outline += curve((12, 22.7), (17.2, 21.1), (21, 17.1), (21, 11.5))
-    outline += [(21 * scale, 4.9 * scale)]
-    draw.polygon(outline, fill=RED if alert else GREEN)
+    tile = RED if alert else GREEN
+    draw.rounded_rectangle([0, 0, 4 * size - 1, 4 * size - 1], radius=14 * k, fill=tile)
+    link(32, 17.5, 17, 45)
     if alert:
-        line((12, 7), (12, 13))
-        draw.ellipse([10.6 * scale, 15 * scale, 13.4 * scale, 17.8 * scale], fill=DARK)
-    else:
-        line((8, 12), (11, 15), (16, 9.5))
+        link(32, 17.5, 47, 45)
+        link(17, 45, 47, 45)
+    for x, y in ((32, 17.5), (17, 45), (47, 45)):
+        dot(x, y, 9.5, DARK)
+    if not alert:
+        dot(47, 45, 4.5, tile)  # hollow: this signal has not fired
     return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
@@ -65,7 +63,7 @@ class PystrayTray:
         import pystray
 
         item = pystray.MenuItem
-        self._icons = {alert: shield(alert) for alert in (False, True)}
+        self._icons = {alert: icon(alert) for alert in (False, True)}
         self._icon: Any = pystray.Icon("sentinel", self._icons[False], "Sentinel", pystray.Menu(
             item("Open Sentinel", lambda: actions.open(), default=True),
             item(lambda _: "Resume protection" if actions.is_paused() else "Pause protection",

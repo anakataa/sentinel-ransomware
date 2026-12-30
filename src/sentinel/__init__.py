@@ -5,4 +5,4 @@ Pipeline:  watchdog events -> {velocity, entropy, canary} detectors
            -> mitigation (psutil) + audit (SQLite).
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"

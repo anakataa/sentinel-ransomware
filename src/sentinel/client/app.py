@@ -134,6 +134,7 @@ class ClientApp:
         self.service.on_quit = self.quit
         self.service.on_incident.append(self._on_incident)
         self.service.on_change.append(self._on_change)
+        self.service.on_resolved.append(self._on_resolved)
 
     @property
     def url(self) -> str:
@@ -164,7 +165,7 @@ class ClientApp:
         """Toasts load their icon from disk, long after a one-file build unpacked itself."""
         path = self.service.config_path.parent / "sentinel.png"
         try:
-            tray.shield(alert=False, size=128).save(path)
+            tray.icon(alert=False, size=128).save(path)
         except (ImportError, OSError) as exc:
             log.warning("could not write %s: %s", path, exc)
         return path
@@ -194,6 +195,10 @@ class ClientApp:
     def _on_change(self) -> None:
         if self.tray is not None:
             self.tray.refresh()
+
+    def _on_resolved(self) -> None:
+        if self.tray is not None and incidents.current_incident(self.service.db) is None:
+            self.tray.set_alert(False)
 
     def toggle_pause(self) -> None:
         self.service.update_config({"mode": "protect" if self.service.mode == "watch-only" else "watch-only"})

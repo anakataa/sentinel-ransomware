@@ -181,6 +181,7 @@ class AgentService:
         self.error: str | None = None
         self.on_incident: list[Callable[[int], None]] = []
         self.on_change: list[Callable[[], None]] = []   # settings were applied
+        self.on_resolved: list[Callable[[], None]] = []  # an incident was marked as resolved
         self.on_show: Callable[[], None] | None = None  # second launch: show the window
         self.on_quit: Callable[[], None] | None = None  # `client --quit`
         self._lock = threading.RLock()                  # serializes restarts and config writes
@@ -282,6 +283,16 @@ class AgentService:
                     self._apply({"mitigation": {"whitelist": [*names, name]}})
                 self.audit.write("INFO", "system", incidents.TRUSTED_MESSAGE, process=name)
 
+    def dismiss(self, incident_id: Any) -> None:
+        """Mark an incident and all earlier ones as resolved. Nothing is deleted or trusted."""
+        if type(incident_id) is not int or not 0 < incident_id < 2**63 \
+                or incidents.get_incident(self.db, incident_id) is None:
+            raise ValueError("unknown incident")
+        self.audit.write("INFO", "system", incidents.RESOLVED_MESSAGE, details={
+            "incident_id": incident_id, "through": incidents.last_settled_with(self.db, incident_id)})
+        for cb in self.on_resolved:
+            cb()
+
     def _apply(self, changes: dict[str, Any]) -> None:
         with self._lock:
             old = self.cfg
@@ -308,6 +319,18 @@ class AgentService:
     def _covered(path: Path, folders: Iterable[Path]) -> bool:
         return any(f.resolve() == path or f.resolve() in path.parents for f in folders)
 
+    def reset_sandbox(self) -> None:
+        """Regenerate the demo documents while no agent watches: it would take
+        hundreds of rewritten files for an attack."""
+        with self._lock:
+            if self.attack.running():
+                raise RuntimeError("attack in progress")
+            self._stop_agent()
+            try:
+                self.attack.reset()
+            finally:
+                self._start_agent()
+
     def launch_attack(self, rate: float, stealth: bool) -> int:
         """Run the simulator in the sandbox, creating and watching it if needed."""
         with self._lock:
@@ -315,12 +338,16 @@ class AgentService:
                 raise RuntimeError("attack already running")
             if self.agent is None:
                 raise RuntimeError(self.error or "the agent is not running")
-            self.attack.ensure_sandbox()
-            if self.attack.state()["plaintext"] < min(MIN_DEMO_FILES, self.attack.files):
-                self.attack.reset()
-            if not self._covered(self.attack.sandbox, self.agent.cfg.watch_paths):
+            # The first creation counts as a reset too: the sandbox may lie in a protected folder.
+            if not self._sandbox_ready() or \
+                    self.attack.state()["plaintext"] < min(MIN_DEMO_FILES, self.attack.files):
+                self.reset_sandbox()
+                time.sleep(SETTLE_AFTER_RESTART)
+            elif not self._covered(self.attack.sandbox, self.agent.cfg.watch_paths):
                 self._restart()
                 time.sleep(SETTLE_AFTER_RESTART)
+            if self.agent is None:
+                raise RuntimeError(self.error or "the agent is not running")
             return self.attack.launch(rate, stealth)
 
     def main_folder(self, files: Iterable[str]) -> str:
@@ -382,6 +409,7 @@ class AgentService:
             "trusted": list(self.cfg.mitigation.whitelist),
             "attack_running": self.attack.running(),
             "incident": incidents.current_incident(self.db, now),
+            "recent_incident": incidents.any_recent(self.db, now),
             "server_time": now,
         }
 

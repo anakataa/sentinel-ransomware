@@ -7,7 +7,8 @@
 # The client is built only if the `client` extra is installed.
 # The dashboard HTML and the mock-ransomware simulator are bundled so that
 # demos work without a Python installation. packaging/sentinel.ico is the tray
-# shield, saved with:  tray.shield(False, 256).save("packaging/sentinel.ico")
+# icon, saved with:  tray.icon(False, 256).save("packaging/sentinel.ico",
+#     sizes=[(n, n) for n in (16, 24, 32, 48, 64, 128, 256)])
 
 import os
 from importlib.util import find_spec

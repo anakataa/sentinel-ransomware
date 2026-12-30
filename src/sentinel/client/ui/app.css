@@ -27,7 +27,7 @@ h2 { font-size: 15px; font-weight: 600; }
 
 nav { width: 232px; flex: none; border-right: 1px solid var(--line); padding: 24px 16px; display: flex; flex-direction: column; gap: 6px; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 10px 22px; font: 700 19px "Space Grotesk", Inter, sans-serif; }
-.shield { fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linejoin: round; width: 26px; height: 26px; }
+.mark { color: var(--accent); width: 28px; height: 28px; }
 nav a { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 12px; border-radius: 8px; color: var(--soft); text-decoration: none; }
 nav a svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 nav a:hover { background: var(--panel); }
@@ -43,7 +43,7 @@ main { flex: 1; min-width: 0; height: 100%; overflow: auto; padding: 28px 32px; 
 .hero { display: flex; align-items: center; justify-content: space-between; gap: 24px; background: var(--hero-bg); border: 1px solid var(--hero-line); border-radius: 14px; padding: 24px 28px; }
 .hero-main { display: flex; align-items: center; gap: 20px; min-width: 0; }
 .hero-icon { flex: none; width: 64px; height: 64px; border-radius: 16px; background: var(--accent); display: grid; place-items: center; }
-.hero-icon .shield { width: 34px; height: 34px; stroke: var(--bg); stroke-width: 2; }
+.hero-icon .mark { width: 44px; height: 44px; color: var(--bg); }
 .hero-sub { color: var(--hero-sub); margin-top: 2px; overflow-wrap: anywhere; }
 .hero .outline { border-color: var(--hero-line); }
 

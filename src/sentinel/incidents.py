@@ -22,6 +22,7 @@ RECENT = 24 * 3600.0       # the client is "protected" after a day without incid
 SAME_ATTACK = 60.0         # verdicts closer together than this are about one attack
 MAX_ALERTS_SHOWN = 4       # earlier alerts listed in a timeline; more are summed up
 TRUSTED_MESSAGE = "program trusted"
+RESOLVED_MESSAGE = "incident marked as resolved"
 KINDS = ("velocity", "entropy", "canary")
 
 
@@ -86,22 +87,60 @@ def list_incidents(db: Path, limit: int = 50) -> list[dict[str, Any]]:
     return result
 
 
-def current_incident(db: Path, now: float | None = None) -> dict[str, Any] | None:
-    """The incident the main window should show, or ``None`` for "protected".
+def _resolved_through(conn: sqlite3.Connection) -> int:
+    """This incident and all earlier ones are resolved; 0 if none is."""
+    return max((_row(r)["details"].get("through", 0) for r in conn.execute(
+        "SELECT * FROM audit_log WHERE category='system' AND message=?", (RESOLVED_MESSAGE,))), default=0)
 
-    The latest one of the last 24 h, except that a stop is not hidden by a
-    follow-up alert about the same attack. Incidents of a program the user has
-    trusted *since* are settled and don't count.
+
+def _open_incidents(db: Path, now: float) -> list[dict[str, Any]]:
+    """Incidents of the last 24 h that still need the user, newest first.
+
+    Those marked as resolved, and those of a program the user has trusted
+    *since*, are settled.
     """
-    now = time.time() if now is None else now
     recent = [i for i in list_incidents(db, 50) if now - i["time"] < RECENT]
     if not recent:
-        return None
+        return []
     with closing(_connect(db)) as conn:
         trusted = {(r["process"] or "").lower(): r["ts"] for r in conn.execute(
             "SELECT process, ts FROM audit_log WHERE category='system' AND message=? ORDER BY id",
             (TRUSTED_MESSAGE,))}
-    open_ = [i for i in recent if i["time"] > trusted.get((i["process"] or "").lower(), 0.0)]
+        resolved = _resolved_through(conn)
+    return [i for i in recent
+            if i["id"] > resolved and i["time"] > trusted.get((i["process"] or "").lower(), 0.0)]
+
+
+def current_incident(db: Path, now: float | None = None) -> dict[str, Any] | None:
+    """The incident the main window should show, or ``None`` for "protected".
+
+    The latest open one, except that a stop is not hidden by a follow-up alert
+    about the same attack.
+    """
+    return _shown(_open_incidents(db, time.time() if now is None else now))
+
+
+def last_settled_with(db: Path, incident_id: int, now: float | None = None) -> int:
+    """The newest incident that resolving ``incident_id`` settles.
+
+    Usually itself. If it is a stop shown in place of follow-up alerts about the
+    same attack, they are settled too: they would take its place otherwise.
+    """
+    open_ = _open_incidents(db, time.time() if now is None else now)
+    shown = _shown(open_)
+    return open_[0]["id"] if shown is not None and shown["id"] == incident_id else incident_id
+
+
+def any_recent(db: Path, now: float) -> bool:
+    """Whether anything was detected in the last 24 h, settled or not."""
+    if not db.exists():
+        return False
+    with closing(_connect(db)) as conn:
+        return conn.execute("SELECT 1 FROM audit_log WHERE category='verdict' AND ts > ? LIMIT 1",
+                            (now - RECENT,)).fetchone() is not None
+
+
+def _shown(open_: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not open_:
         return None
     latest = open_[0]
@@ -180,6 +219,7 @@ def get_incident(db: Path, incident_id: int) -> dict[str, Any] | None:
         # The signal that completes the quorum is logged right before the agent responds.
         detected = signals[-1]["ts"] if signals else v["ts"]
         earlier = _earlier_alerts(conn, incident_id, detected)
+        resolved = incident_id <= _resolved_through(conn)
     if earlier:
         detected = earlier[0]["detected"]
     result = _summary(v, after)
@@ -195,6 +235,7 @@ def get_incident(db: Path, incident_id: int) -> dict[str, Any] | None:
             peaks[kind] = max(value, peaks.get(kind) or 0.0)
     limits = extra.get("limits") or {}
     result.update({
+        "resolved": resolved,
         "detected": detected,
         "stopped_after": action["ts"] - detected if action and result["state"] == "stopped" else None,
         "signals": [{"kind": k, "triggered": k in v["details"].get("signals", []),

@@ -92,7 +92,7 @@ def test_quit_running_instance(httpd, monkeypatch):
     asked = threading.Event()
     service.on_quit = asked.set
     monkeypatch.setattr(app.psutil, "wait_procs", lambda procs, timeout: (procs, []))  # it is this process
-    assert app.main(port=port, stop=True) == 0 and asked.is_set()
+    assert app.main(port=port, stop=True) == 0 and asked.wait(5)  # the reply is sent before on_quit runs
 
 
 def test_quit_without_running_instance(tmp_path):
@@ -221,6 +221,27 @@ def test_alert_only_verdict_turns_tray_red_without_toast(desktop):
     assert a.tray.alert and a.notifier.shown == []
 
 
+def test_tray_is_normal_again_once_everything_is_resolved(desktop):
+    a, _ = desktop
+    first = write_incident(a.service.audit, time.time() - 300)
+    second = write_incident(a.service.audit, time.time())
+    a.announce(second)
+    a.service.dismiss(first)
+    assert a.tray.alert  # the second one is still open
+    a.service.dismiss(second)
+    assert not a.tray.alert
+
+
+def test_toast_icon_of_an_older_version_is_replaced(desktop):
+    Image = pytest.importorskip("PIL.Image")
+    a, _ = desktop
+    path = a.service.config_path.parent / "sentinel.png"
+    Image.new("RGBA", (128, 128), "blue").save(path)
+    assert a._icon_file() == path
+    with Image.open(path) as image:
+        assert image.tobytes() == tray.icon(False, 128).tobytes()
+
+
 def test_pause_and_resume_from_the_tray(desktop):
     a, _ = desktop
     a.toggle_pause()
@@ -254,10 +275,18 @@ def test_missing_gui_packages_are_not_fatal(tmp_path, monkeypatch):
     assert notify.create(print, tmp_path / "x.png") is None
 
 
-def test_shield_icons_differ():
+def test_icons_differ():
     pytest.importorskip("PIL")
-    ok, alert = tray.shield(False, 32), tray.shield(True, 32)
+    ok, alert = tray.icon(False, 32), tray.icon(True, 32)
     assert ok.size == (32, 32)
     for image, colour in ((ok, (0xD4, 0xF2, 0x5E)), (alert, (0xFF, 0x7A, 0x52))):
-        assert all(abs(a - b) <= 3 for a, b in zip(image.getpixel((16, 4)), colour))  # resampling rounds
+        assert all(abs(a - b) <= 3 for a, b in zip(image.getpixel((28, 4)), colour))  # resampling rounds
     assert ok.getpixel((0, 31))[3] == 0  # transparent corner
+    third = (47 // 2, 45 // 2)  # the signal that has not fired is hollow
+    assert ok.getpixel(third)[0] > 0xA0 and alert.getpixel(third)[0] < 0x30
+
+
+def test_old_icon_is_gone():
+    root = UI_DIR.parents[3]
+    for path in [*UI_DIR.glob("*.*"), root / "site" / "index.html"]:
+        assert "M12 2.5 4 5.5" not in path.read_text(encoding="utf-8"), path
