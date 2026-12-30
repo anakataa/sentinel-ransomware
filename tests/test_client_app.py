@@ -92,7 +92,7 @@ def test_quit_running_instance(httpd, monkeypatch):
     asked = threading.Event()
     service.on_quit = asked.set
     monkeypatch.setattr(app.psutil, "wait_procs", lambda procs, timeout: (procs, []))  # it is this process
-    assert app.main(port=port, stop=True) == 0 and asked.is_set()
+    assert app.main(port=port, stop=True) == 0 and asked.wait(5)  # the reply is sent before on_quit runs
 
 
 def test_quit_without_running_instance(tmp_path):
