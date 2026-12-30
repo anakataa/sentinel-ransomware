@@ -164,7 +164,7 @@ class ClientApp:
         """Toasts load their icon from disk, long after a one-file build unpacked itself."""
         path = self.service.config_path.parent / "sentinel.png"
         try:
-            tray.shield(alert=False, size=128).save(path)
+            tray.icon(alert=False, size=128).save(path)
         except (ImportError, OSError) as exc:
             log.warning("could not write %s: %s", path, exc)
         return path
