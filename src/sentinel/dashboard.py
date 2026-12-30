@@ -313,7 +313,7 @@ def make_handler(html: Path, db: Path, attack: AttackRunner, service: "AgentServ
 
         def _demo_post(self, path: str, body: Any) -> None:
             if path == "/api/reset":
-                attack.reset()
+                (attack.reset if service is None else service.reset_sandbox)()
                 return self._json({"ok": True})
             body = body if isinstance(body, dict) else {}
             rate = max(0.0, min(500.0, float(body.get("rate", 20))))
